@@ -7,6 +7,7 @@
 #include <exec.h>
 #include <kmalloc.h>
 #include <memcpy.h>
+#include <resource.h>
 #include <uaccess.h>
 #include <vfs.h>
 #include <vm.h>
@@ -46,9 +47,9 @@ int exec_load(struct vmspace *vm, struct vnode *vn, uintptr_t base,
     if (vnode_read(vn, &eh, sizeof(eh), 0) != sizeof(eh) || bad_header(&eh)) {
         return -ENOEXEC;
     }
-    uintptr_t   bias   = eh.e_type == ET_DYN ? base : 0;
-    size_t      phsize = eh.e_phnum * sizeof(Elf64_Phdr);
-    Elf64_Phdr *ph     = kmalloc(phsize ? phsize : 1);
+    uintptr_t bias = eh.e_type == ET_DYN ? base : 0;
+    size_t phsize = eh.e_phnum * sizeof(Elf64_Phdr);
+    Elf64_Phdr *ph = kmalloc(phsize ? phsize : 1);
     if (!ph) {
         return -ENOMEM;
     }
@@ -105,15 +106,15 @@ int exec_load(struct vmspace *vm, struct vnode *vn, uintptr_t base,
             vm->brk_base = vm->brk = brk;
         }
         img->entry = entry;
-        img->phdr  = phdr ? phdr : phdr_in_load;
+        img->phdr = phdr ? phdr : phdr_in_load;
         img->phnum = eh.e_phnum;
-        img->base  = bias;
+        img->base = bias;
     }
     return err;
 }
 
 static int args_init(struct exec_args *a) {
-    *a     = (struct exec_args){0};
+    *a = (struct exec_args){0};
     a->buf = kmalloc(EXEC_STRINGS_MAX);
     return a->buf ? 0 : -ENOMEM;
 }
@@ -125,7 +126,7 @@ void exec_args_free(struct exec_args *a) {
 
 static int args_push(struct exec_args *a, const char *s, int user) {
     size_t room = EXEC_STRINGS_MAX - a->len;
-    long   n;
+    long n;
 
     if (room == 0) {
         return -E2BIG;
@@ -202,12 +203,16 @@ int exec_args_from_user(struct exec_args *a, const char *const *uargv,
     return args_collect(a, uargv, uenvp, 1);
 }
 
+#define STACK_MIN (64 * 1024)
+
 int exec_setup_stack(struct vmspace *vm, const struct exec_args *a,
                      const struct exec_image *img, const struct cred *c,
                      const char *path, uintptr_t *rsp) {
-    uintptr_t top  = vm->stack_top;
-    uint64_t  span = USER_STACK_MAX;
-    int       err =
+    uintptr_t top = vm->stack_top;
+    uint64_t limit = rlimit_cur(RLIMIT_STACK);
+    uint64_t span = limit < USER_STACK_MAX ? limit : USER_STACK_MAX;
+    span = span < STACK_MIN ? STACK_MIN : span & ~0xfffULL;
+    int err =
         vm_map(vm, top - span, top, PROT_READ | PROT_WRITE, nullptr, 0, 0);
     if (err) {
         return err;
@@ -217,7 +222,7 @@ int exec_setup_stack(struct vmspace *vm, const struct exec_args *a,
     while (path[pathlen]) {
         pathlen++;
     }
-    uintptr_t execfn  = top - (pathlen + 1);
+    uintptr_t execfn = top - (pathlen + 1);
     uintptr_t strings = (execfn - a->len) & ~(uintptr_t)15;
 
     uint64_t aux[] = {
@@ -239,17 +244,17 @@ int exec_setup_stack(struct vmspace *vm, const struct exec_args *a,
         AT_NULL,   0,
     };
 
-    size_t    nptr = 1 + (size_t)a->argc + 1 + (size_t)a->envc + 1;
-    size_t    size = nptr * sizeof(uint64_t) + sizeof(aux);
-    uintptr_t sp   = (strings - size) & ~(uintptr_t)15;
+    size_t nptr = 1 + (size_t)a->argc + 1 + (size_t)a->envc + 1;
+    size_t size = nptr * sizeof(uint64_t) + sizeof(aux);
+    uintptr_t sp = (strings - size) & ~(uintptr_t)15;
 
     uint64_t *vec = kmalloc(size);
     if (!vec) {
         return -ENOMEM;
     }
-    size_t    n   = 0;
+    size_t n = 0;
     uintptr_t str = strings;
-    vec[n++]      = (uint64_t)a->argc;
+    vec[n++] = (uint64_t)a->argc;
     for (int i = 0; i <= a->argc + a->envc; i++) {
         if (i == a->argc) {
             vec[n++] = 0;

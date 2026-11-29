@@ -11,6 +11,8 @@
 #include <memset.h>
 #include <mutex.h>
 #include <proc.h>
+#include <resource.h>
+#include <signal.h>
 #include <spinlock.h>
 #include <uaccess.h>
 #include <vfs.h>
@@ -614,14 +616,30 @@ int vfs_umount(const char *path) {
     return 0;
 }
 
+static long fsize_room(uint64_t off, size_t n) {
+    uint64_t lim = rlimit_cur(RLIMIT_FSIZE);
+    if (lim == RLIM_INFINITY || off + n <= lim) {
+        return (long)n;
+    }
+    if (off >= lim) {
+        signal_send(curproc(), SIGXFSZ);
+        return -EFBIG;
+    }
+    return (long)(lim - off);
+}
+
 long vnode_write(struct vnode *vn, const void *buf, size_t n, uint64_t off) {
     if (!vn->fs->vops->write) {
         return -EROFS;
     }
+    long room = n ? fsize_room(off, n) : 0;
+    if (room < 0) {
+        return room;
+    }
     if (n) {
         vfs_touch(vn, VFS_MTIME | VFS_CTIME, 0);
     }
-    return vn->fs->vops->write(vn, buf, n, off);
+    return vn->fs->vops->write(vn, buf, (size_t)room, off);
 }
 
 #define BOUNCE 4096
@@ -1236,6 +1254,11 @@ int vfs_truncate(struct vnode *vn, int64_t size) {
     }
     if (!vn->fs->vops->truncate) {
         return -EROFS;
+    }
+    uint64_t lim = rlimit_cur(RLIMIT_FSIZE);
+    if (lim != RLIM_INFINITY && (uint64_t)size > lim) {
+        signal_send(curproc(), SIGXFSZ);
+        return -EFBIG;
     }
     vfs_touch(vn, VFS_MTIME | VFS_CTIME, 0);
     int err = vn->fs->vops->truncate(vn, (uint64_t)size);

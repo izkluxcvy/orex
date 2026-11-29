@@ -7,6 +7,7 @@
 #include <ktime.h>
 #include <printf.h>
 #include <proc.h>
+#include <resource.h>
 #include <sched.h>
 #include <signal.h>
 #include <spinlock.h>
@@ -17,7 +18,7 @@
 // --- Clock -------------------------------------------------------------------
 
 static uint64_t boot_cycles, hz;
-static int64_t  real_offset;
+static int64_t real_offset;
 
 uint64_t time_mono() {
     if (!hz) {
@@ -30,7 +31,7 @@ uint64_t time_mono() {
 int64_t time_real() { return (int64_t)time_mono() + real_offset; }
 
 void time_init() {
-    hz          = machdep_cycles_hz();
+    hz = machdep_cycles_hz();
     boot_cycles = machdep_cycles();
     real_offset = (int64_t)rtc_read() * NSEC - (int64_t)time_mono();
     printf("time: %ld seconds since the epoch\n", (long)(time_real() / NSEC));
@@ -82,18 +83,18 @@ static int clock_read(long clock, int64_t *ns) {
         return -EINVAL;
     }
     uint64_t flags = spin_lock_irqsave(&sched_lock);
-    int      err   = 0;
+    int err = 0;
     if (clock == CLOCK_PROCESS_CPUTIME_ID) {
         *ns = (int64_t)proc_cpu(curproc());
     } else if (clock & CPUCLOCK_PERTHREAD) {
         struct thread *t = proc_find_thread_locked((pid_t)CPUCLOCK_PID(clock));
-        err              = t ? 0 : -EINVAL;
+        err = t ? 0 : -EINVAL;
         if (t) {
             *ns = (int64_t)thread_cpu(t);
         }
     } else {
         struct proc *p = proc_find_locked((pid_t)CPUCLOCK_PID(clock));
-        err            = p ? 0 : -EINVAL;
+        err = p ? 0 : -EINVAL;
         if (p) {
             *ns = (int64_t)proc_cpu(p);
         }
@@ -126,13 +127,13 @@ static int put_ts(struct k_timespec *u, int64_t ns) {
 
 long sys_clock_gettime(long clock, struct k_timespec *uts) {
     int64_t ns;
-    int     err = clock_read(clock, &ns);
+    int err = clock_read(clock, &ns);
     return err ? err : put_ts(uts, ns);
 }
 
 long sys_clock_getres(long clock, struct k_timespec *uts) {
     int64_t ns;
-    int     err = clock_read(clock, &ns);
+    int err = clock_read(clock, &ns);
     if (err || !uts) {
         return err;
     }
@@ -146,18 +147,18 @@ long sys_clock_getres(long clock, struct k_timespec *uts) {
 enum { KT_WAKE, KT_SIGNAL };
 
 struct ktimer {
-    uint64_t       when;
-    uint64_t       interval;
-    int            armed, kind;
-    int            abs_real;
-    int64_t        real_when;
+    uint64_t when;
+    uint64_t interval;
+    int armed, kind;
+    int abs_real;
+    int64_t real_when;
     struct thread *thread;
-    struct proc   *proc;
-    int            clock, signo, code, id, notify;
-    int            tid;
-    uint64_t       value;
-    int            pending;
-    int            overrun, last_overrun;
+    struct proc *proc;
+    int clock, signo, code, id, notify;
+    int tid;
+    uint64_t value;
+    int pending;
+    int overrun, last_overrun;
     struct ktimer *next;
 };
 
@@ -178,20 +179,20 @@ static void disarm(struct ktimer *t) {
 
 static void arm(struct ktimer *t, uint64_t when) {
     disarm(t);
-    t->when            = when;
+    t->when = when;
     struct ktimer **pp = &armed;
     while (*pp && (*pp)->when <= when) {
         pp = &(*pp)->next;
     }
-    t->next  = *pp;
-    *pp      = t;
+    t->next = *pp;
+    *pp = t;
     t->armed = 1;
 }
 
 static void fire(struct ktimer *t, uint64_t now) {
     if (t->kind == KT_WAKE) {
         struct thread *th = t->thread;
-        th->timed_out     = 1;
+        th->timed_out = 1;
         if (th->state == THREAD_BLOCKED && th->sleep_wq) {
             waitq_remove(th->sleep_wq, th);
             th->sleep_wq = nullptr;
@@ -209,7 +210,7 @@ static void fire(struct ktimer *t, uint64_t now) {
                 t->tid ? proc_find_thread_locked(t->tid) : nullptr;
             if (t->tid && (!th || th->proc != p)) {
             } else if (t->code == SI_TIMER) {
-                info.pid   = t->id;
+                info.pid = t->id;
                 info.value = t->value;
                 t->pending = (th ? signal_send_thread_locked(th, &info)
                                  : signal_send_info_locked(p, &info)) == 1;
@@ -238,10 +239,10 @@ void time_timer_taken(struct proc *p, struct siginfo *info) {
     int id = info->pid;
     if (id >= 0 && id < TIMER_MAX && p->timers[id]) {
         struct ktimer *t = p->timers[id];
-        info->uid        = (uint32_t)t->overrun;
-        t->last_overrun  = t->overrun;
-        t->overrun       = 0;
-        t->pending       = 0;
+        info->uid = (uint32_t)t->overrun;
+        t->last_overrun = t->overrun;
+        t->overrun = 0;
+        t->pending = 0;
     }
 }
 
@@ -258,13 +259,26 @@ static void itimer_tick(struct proc *p, int which, int sig) {
     signal_send_locked(p, sig);
 }
 
+static void cpu_limit(struct proc *p) {
+    uint64_t ticks = p->utime + p->stime;
+    if (ticks % TICK_HZ) {
+        return;
+    }
+    uint64_t secs = ticks / TICK_HZ;
+    if (secs >= p->rlim[RLIMIT_CPU].max) {
+        signal_send_locked(p, SIGKILL);
+    } else if (secs >= p->rlim[RLIMIT_CPU].cur) {
+        signal_send_locked(p, SIGXCPU);
+    }
+}
+
 void time_tick(int user) {
     uint64_t flags = spin_lock_irqsave(&sched_lock);
-    uint64_t now   = time_mono();
+    uint64_t now = time_mono();
     while (armed && armed->when <= now) {
         struct ktimer *t = armed;
-        armed            = t->next;
-        t->armed         = 0;
+        armed = t->next;
+        t->armed = 0;
         fire(t, now);
     }
     struct proc *p = curthread ? curthread->proc : nullptr;
@@ -276,14 +290,15 @@ void time_tick(int user) {
             p->stime++;
         }
         itimer_tick(p, 2, SIGPROF);
+        cpu_limit(p);
     }
     spin_unlock_irqrestore(&sched_lock, flags);
 }
 
 int sleep_until(struct waitq *wq, uint64_t deadline) {
-    struct thread *t  = curthread;
-    struct ktimer  kt = {.kind = KT_WAKE, .thread = t};
-    struct waitq   own;
+    struct thread *t = curthread;
+    struct ktimer kt = {.kind = KT_WAKE, .thread = t};
+    struct waitq own;
     if (!wq) {
         waitq_init(&own);
         wq = &own;
@@ -308,9 +323,9 @@ static void clock_was_set() {
     for (struct ktimer **pp = &armed; *pp;) {
         struct ktimer *t = *pp;
         if (t->abs_real) {
-            *pp      = t->next;
-            t->next  = moved;
-            moved    = t;
+            *pp = t->next;
+            t->next = moved;
+            moved = t;
             t->armed = 0;
             continue;
         }
@@ -318,14 +333,14 @@ static void clock_was_set() {
     }
     while (moved) {
         struct ktimer *t = moved;
-        moved            = t->next;
+        moved = t->next;
         arm(t, to_mono(t->real_when));
     }
 }
 
 long sys_clock_settime(long clock, const struct k_timespec *uts) {
     int64_t ns;
-    int     err = get_ts(uts, &ns);
+    int err = get_ts(uts, &ns);
     if (err) {
         return err;
     }
@@ -336,7 +351,7 @@ long sys_clock_settime(long clock, const struct k_timespec *uts) {
         return -EPERM;
     }
     uint64_t flags = spin_lock_irqsave(&sched_lock);
-    real_offset    = ns - (int64_t)time_mono();
+    real_offset = ns - (int64_t)time_mono();
     clock_was_set();
     spin_unlock_irqrestore(&sched_lock, flags);
     return 0;
@@ -346,8 +361,8 @@ long sys_clock_settime(long clock, const struct k_timespec *uts) {
 
 static long sleep_for(int64_t ns, struct k_timespec *urem) {
     uint64_t deadline = time_mono() + (uint64_t)ns;
-    uint64_t flags    = spin_lock_irqsave(&sched_lock);
-    int      r;
+    uint64_t flags = spin_lock_irqsave(&sched_lock);
+    int r;
     while ((r = sleep_until(nullptr, deadline)) == 0) {
     }
     spin_unlock_irqrestore(&sched_lock, flags);
@@ -364,14 +379,14 @@ static long sleep_for(int64_t ns, struct k_timespec *urem) {
 
 long sys_nanosleep(const struct k_timespec *ureq, struct k_timespec *urem) {
     int64_t ns;
-    int     err = get_ts(ureq, &ns);
+    int err = get_ts(ureq, &ns);
     return err ? err : sleep_for(ns, urem);
 }
 
 long sys_clock_nanosleep(long clock, long flags, const struct k_timespec *ureq,
                          struct k_timespec *urem) {
     int64_t ns, now;
-    int     err = clock_read(clock, &now);
+    int err = clock_read(clock, &now);
     if (err) {
         return err;
     }
@@ -385,12 +400,12 @@ long sys_clock_nanosleep(long clock, long flags, const struct k_timespec *ureq,
         return sleep_for(ns, urem);
     }
 
-    struct ktimer kt = {.kind      = KT_WAKE,
-                        .thread    = curthread,
-                        .abs_real  = clock == CLOCK_REALTIME,
+    struct ktimer kt = {.kind = KT_WAKE,
+                        .thread = curthread,
+                        .abs_real = clock == CLOCK_REALTIME,
                         .real_when = ns};
-    uint64_t      lf = spin_lock_irqsave(&sched_lock);
-    struct waitq  wq;
+    uint64_t lf = spin_lock_irqsave(&sched_lock);
+    struct waitq wq;
     waitq_init(&wq);
     int r = 0;
     while (!r) {
@@ -439,14 +454,14 @@ static void itimer_get(struct proc *p, int which, struct k_itimerval *out) {
         struct ktimer *t = p->itimer_real;
         if (t && t->armed) {
             uint64_t now = time_mono();
-            left         = t->when > now ? t->when - now : 1;
-            interval     = t->interval;
+            left = t->when > now ? t->when - now : 1;
+            interval = t->interval;
         }
     } else {
-        left     = p->itimer_left[which];
+        left = p->itimer_left[which];
         interval = p->itimer_interval[which];
     }
-    out->value    = ns_tv(left);
+    out->value = ns_tv(left);
     out->interval = ns_tv(interval);
 }
 
@@ -455,7 +470,7 @@ long sys_getitimer(long which, void *ucur) {
         return -EINVAL;
     }
     struct k_itimerval cur;
-    uint64_t           flags = spin_lock_irqsave(&sched_lock);
+    uint64_t flags = spin_lock_irqsave(&sched_lock);
     itimer_get(curproc(), (int)which, &cur);
     spin_unlock_irqrestore(&sched_lock, flags);
     return copy_to_user(ucur, &cur, sizeof(cur));
@@ -474,23 +489,23 @@ long sys_setitimer(long which, const void *unew, void *uold) {
         nv.interval.sec < 0) {
         return -EINVAL;
     }
-    struct proc   *p = curproc();
+    struct proc *p = curproc();
     struct ktimer *t = nullptr;
     if (which == ITIMER_REAL && !p->itimer_real && !(t = kmalloc(sizeof(*t)))) {
         return -ENOMEM;
     }
     uint64_t flags = spin_lock_irqsave(&sched_lock);
     if (t) {
-        *t             = (struct ktimer){.kind   = KT_SIGNAL,
-                                         .proc   = p,
-                                         .signo  = SIGALRM,
-                                         .code   = SI_KERNEL,
-                                         .notify = 1};
+        *t = (struct ktimer){.kind = KT_SIGNAL,
+                             .proc = p,
+                             .signo = SIGALRM,
+                             .code = SI_KERNEL,
+                             .notify = 1};
         p->itimer_real = t;
     }
     itimer_get(p, (int)which, &old);
     if (unew) {
-        uint64_t value    = tv_ns(nv.value);
+        uint64_t value = tv_ns(nv.value);
         uint64_t interval = tv_ns(nv.interval);
         if (which == ITIMER_REAL) {
             disarm(p->itimer_real);
@@ -499,7 +514,7 @@ long sys_setitimer(long which, const void *unew, void *uold) {
                 arm(p->itimer_real, time_mono() + value);
             }
         } else {
-            p->itimer_left[which]     = value;
+            p->itimer_left[which] = value;
             p->itimer_interval[which] = value ? interval : 0;
         }
     }
@@ -515,8 +530,8 @@ long sys_setitimer(long which, const void *unew, void *uold) {
 
 struct k_sigevent {
     uint64_t value;
-    int32_t  signo, notify;
-    int32_t  pad[12];
+    int32_t signo, notify;
+    int32_t pad[12];
 };
 
 struct k_itimerspec {
@@ -525,7 +540,7 @@ struct k_itimerspec {
 
 long sys_timer_create(long clock, const void *usev, int *uid) {
     int64_t now;
-    int     err = clock_read(clock, &now);
+    int err = clock_read(clock, &now);
     if (err) {
         return err;
     }
@@ -544,9 +559,9 @@ long sys_timer_create(long clock, const void *usev, int *uid) {
         return -EINVAL;
     }
     if (sev.notify == SIGEV_THREAD_ID) {
-        uint64_t       f  = spin_lock_irqsave(&sched_lock);
+        uint64_t f = spin_lock_irqsave(&sched_lock);
         struct thread *th = proc_find_thread_locked(sev.pad[0]);
-        int            ok = th && th->proc == curproc();
+        int ok = th && th->proc == curproc();
         spin_unlock_irqrestore(&sched_lock, f);
         if (!ok) {
             return -EINVAL;
@@ -556,9 +571,9 @@ long sys_timer_create(long clock, const void *usev, int *uid) {
     if (!t) {
         return -ENOMEM;
     }
-    struct proc *p     = curproc();
-    uint64_t     flags = spin_lock_irqsave(&sched_lock);
-    int          id    = 0;
+    struct proc *p = curproc();
+    uint64_t flags = spin_lock_irqsave(&sched_lock);
+    int id = 0;
     while (id < TIMER_MAX && p->timers[id]) {
         id++;
     }
@@ -567,12 +582,12 @@ long sys_timer_create(long clock, const void *usev, int *uid) {
         kfree(t);
         return -EAGAIN;
     }
-    *t = (struct ktimer){.kind   = KT_SIGNAL,
-                         .proc   = p,
-                         .clock  = (int)clock,
-                         .signo  = sev.signo,
-                         .code   = SI_TIMER,
-                         .id     = id,
+    *t = (struct ktimer){.kind = KT_SIGNAL,
+                         .proc = p,
+                         .clock = (int)clock,
+                         .signo = sev.signo,
+                         .code = SI_TIMER,
+                         .id = id,
                          .notify = signals,
                          .tid = sev.notify == SIGEV_THREAD_ID ? sev.pad[0] : 0,
                          .value = usev ? sev.value : (uint64_t)id};
@@ -591,9 +606,9 @@ static struct ktimer *timer_of(long id) {
 }
 
 static void timer_get(struct ktimer *t, struct k_itimerspec *out) {
-    uint64_t now  = time_mono();
-    int64_t  left = t->armed ? (int64_t)(t->when > now ? t->when - now : 1) : 0;
-    *out          = (struct k_itimerspec){
+    uint64_t now = time_mono();
+    int64_t left = t->armed ? (int64_t)(t->when > now ? t->when - now : 1) : 0;
+    *out = (struct k_itimerspec){
         {(int64_t)t->interval / NSEC, (int64_t)t->interval % NSEC},
         {left / NSEC, left % NSEC}};
 }
@@ -608,8 +623,8 @@ long sys_timer_settime(long id, long tflags, const void *unew, void *uold) {
         nv.interval.sec < 0) {
         return -EINVAL;
     }
-    uint64_t       flags = spin_lock_irqsave(&sched_lock);
-    struct ktimer *t     = timer_of(id);
+    uint64_t flags = spin_lock_irqsave(&sched_lock);
+    struct ktimer *t = timer_of(id);
     if (!t) {
         spin_unlock_irqrestore(&sched_lock, flags);
         return -EINVAL;
@@ -617,16 +632,16 @@ long sys_timer_settime(long id, long tflags, const void *unew, void *uold) {
     timer_get(t, &old);
     disarm(t);
     int64_t value = nv.value.sec * NSEC + nv.value.nsec;
-    t->interval   = (uint64_t)(nv.interval.sec * NSEC + nv.interval.nsec);
-    t->abs_real   = 0;
+    t->interval = (uint64_t)(nv.interval.sec * NSEC + nv.interval.nsec);
+    t->abs_real = 0;
     if (value) {
         uint64_t when;
         if (!(tflags & TIMER_ABSTIME)) {
             when = time_mono() + (uint64_t)value;
         } else if (t->clock == CLOCK_REALTIME) {
-            t->abs_real  = 1;
+            t->abs_real = 1;
             t->real_when = value;
-            when         = to_mono(value);
+            when = to_mono(value);
         } else {
             when = (uint64_t)value;
         }
@@ -638,8 +653,8 @@ long sys_timer_settime(long id, long tflags, const void *unew, void *uold) {
 
 long sys_timer_gettime(long id, void *ucur) {
     struct k_itimerspec cur;
-    uint64_t            flags = spin_lock_irqsave(&sched_lock);
-    struct ktimer      *t     = timer_of(id);
+    uint64_t flags = spin_lock_irqsave(&sched_lock);
+    struct ktimer *t = timer_of(id);
     if (t) {
         timer_get(t, &cur);
     }
@@ -648,17 +663,17 @@ long sys_timer_gettime(long id, void *ucur) {
 }
 
 long sys_timer_getoverrun(long id) {
-    uint64_t       flags = spin_lock_irqsave(&sched_lock);
-    struct ktimer *t     = timer_of(id);
-    long           r     = t ? t->last_overrun : -EINVAL;
+    uint64_t flags = spin_lock_irqsave(&sched_lock);
+    struct ktimer *t = timer_of(id);
+    long r = t ? t->last_overrun : -EINVAL;
     spin_unlock_irqrestore(&sched_lock, flags);
     return r;
 }
 
 long sys_timer_delete(long id) {
-    struct proc   *p     = curproc();
-    uint64_t       flags = spin_lock_irqsave(&sched_lock);
-    struct ktimer *t     = timer_of(id);
+    struct proc *p = curproc();
+    uint64_t flags = spin_lock_irqsave(&sched_lock);
+    struct ktimer *t = timer_of(id);
     if (t) {
         disarm(t);
         p->timers[id] = nullptr;
@@ -719,11 +734,11 @@ void time_reap(struct proc *parent, struct proc *child) {
 #define CLK_TCK 100
 
 long sys_times(void *utms) {
-    struct proc *p      = curproc();
-    int64_t      tms[4] = {(int64_t)p->utime * CLK_TCK / TICK_HZ,
-                           (int64_t)p->stime * CLK_TCK / TICK_HZ,
-                           (int64_t)p->cutime * CLK_TCK / TICK_HZ,
-                           (int64_t)p->cstime * CLK_TCK / TICK_HZ};
+    struct proc *p = curproc();
+    int64_t tms[4] = {(int64_t)p->utime * CLK_TCK / TICK_HZ,
+                      (int64_t)p->stime * CLK_TCK / TICK_HZ,
+                      (int64_t)p->cutime * CLK_TCK / TICK_HZ,
+                      (int64_t)p->cstime * CLK_TCK / TICK_HZ};
     if (utms && copy_to_user(utms, tms, sizeof(tms)) != 0) {
         return -EFAULT;
     }
@@ -732,7 +747,7 @@ long sys_times(void *utms) {
 
 struct k_rusage {
     struct k_timeval utime, stime;
-    int64_t          rest[14];
+    int64_t rest[14];
 };
 
 static struct k_timeval ticks_tv(uint64_t ticks) {
@@ -741,7 +756,7 @@ static struct k_timeval ticks_tv(uint64_t ticks) {
 }
 
 void time_rusage(struct proc *p, int which, void *out) {
-    uint64_t u  = which != 1 ? p->utime : 0;
+    uint64_t u = which != 1 ? p->utime : 0;
     uint64_t st = which != 1 ? p->stime : 0;
     if (which) {
         u += p->cutime;

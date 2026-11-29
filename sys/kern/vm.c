@@ -8,6 +8,7 @@
 #include <memset.h>
 #include <mutex.h>
 #include <proc.h>
+#include <resource.h>
 #include <vfs.h>
 #include <vm.h>
 #include <vobj.h>
@@ -427,6 +428,19 @@ static int user_range(uintptr_t addr, size_t size) {
            size <= USER_TOP - addr;
 }
 
+static uint64_t mapped(struct vmspace *vm) {
+    uint64_t n = 0;
+    for (struct vm_area *a = vm->areas; a; a = a->next) {
+        n += a->end - a->start;
+    }
+    return n;
+}
+
+static int as_allows(struct vmspace *vm, uint64_t size) {
+    uint64_t lim = rlimit_cur(RLIMIT_AS);
+    return lim == RLIM_INFINITY || mapped(vm) + size <= lim;
+}
+
 static long do_mmap(uintptr_t addr, size_t len, long prot, long flags, long fd,
                     long off) {
     struct proc *p = curproc();
@@ -462,6 +476,9 @@ static long do_mmap(uintptr_t addr, size_t len, long prot, long flags, long fd,
         }
     }
 
+    if (!as_allows(vm, size)) {
+        return -ENOMEM;
+    }
     if (flags & MAP_FIXED) {
         if (!user_range(addr, size)) {
             return -EINVAL;
@@ -541,8 +558,10 @@ static long do_brk(uintptr_t addr) {
     }
     uintptr_t old = page_up(vm->brk);
     uintptr_t new = page_up(addr);
+    uint64_t data = rlimit_cur(RLIMIT_DATA);
     if (new > old) {
-        if (!range_free(vm, old, new) ||
+        if ((data != RLIM_INFINITY && addr - vm->brk_base > data) ||
+            !as_allows(vm, new - old) || !range_free(vm, old, new) ||
             vm_map(vm, old, new, PROT_READ | PROT_WRITE, nullptr, 0, 0)) {
             return (long)vm->brk;
         }

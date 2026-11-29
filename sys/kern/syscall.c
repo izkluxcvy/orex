@@ -13,6 +13,7 @@
 #include <memset.h>
 #include <printf.h>
 #include <proc.h>
+#include <resource.h>
 #include <signal.h>
 #include <syscall.h>
 #include <thread.h>
@@ -526,6 +527,14 @@ static long sys_fstatfs(long fd, struct k_statfs *ust) {
     return statfs_of(f->vnode, ust);
 }
 
+static long sys_getrlimit(long which, struct rlimit64 *uold) {
+    return sys_prlimit64(0, which, nullptr, uold);
+}
+
+static long sys_setrlimit(long which, const struct rlimit64 *unew) {
+    return sys_prlimit64(0, which, unew, nullptr);
+}
+
 static long sys_get_robust_list(long tid, uintptr_t *uhead, size_t *ulen) {
     uint64_t lf = spin_lock_irqsave(&sched_lock);
     struct thread *t = tid ? proc_find_thread_locked((pid_t)tid) : curthread;
@@ -782,6 +791,13 @@ long syscall_dispatch(long nr, long a0, long a1, long a2, long a3, long a4,
         return sys_statfs((const char *)a0, (struct k_statfs *)a1);
     case SYS_fstatfs:
         return sys_fstatfs(a0, (struct k_statfs *)a1);
+    case SYS_getrlimit:
+        return sys_getrlimit(a0, (struct rlimit64 *)a1);
+    case SYS_setrlimit:
+        return sys_setrlimit(a0, (const struct rlimit64 *)a1);
+    case SYS_prlimit64:
+        return sys_prlimit64(a0, a1, (const struct rlimit64 *)a2,
+                             (struct rlimit64 *)a3);
     case SYS_fchmodat2:
         return attr_at(a0, (const char *)a1, a3, 1, a2, 0);
     case SYS_chown:

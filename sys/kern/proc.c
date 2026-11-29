@@ -6,6 +6,7 @@
 #include <fd.h>
 #include <futex.h>
 #include <kmalloc.h>
+#include <memcpy.h>
 #include <memset.h>
 #include <proc.h>
 #include <sched.h>
@@ -109,6 +110,11 @@ static void proc_start(struct proc *p, struct proc *parent) {
     p->ctty = parent->ctty;
     p->cwd = parent->cwd ? vnode_ref(parent->cwd) : nullptr;
     p->umask = parent->umask;
+    if (parent == &proc0) {
+        rlimit_init(p);
+    } else {
+        memcpy(p->rlim, parent->rlim, sizeof(p->rlim));
+    }
     if (p->pid == 1) {
         initproc = p;
         p->pgid = p->sid = 1;
@@ -280,12 +286,26 @@ static int sole_thread(struct proc *p) {
 
 static void *fork_placeholder(void *arg) { return arg; }
 
+static uint64_t count_procs(uid_t ruid) {
+    uint64_t n = 0;
+    uint64_t flags = spin_lock_irqsave(&sched_lock);
+    for (struct proc *q = proc_list; q; q = q->all_next) {
+        n += q->state == PROC_ALIVE && q->cred.ruid == ruid;
+    }
+    spin_unlock_irqrestore(&sched_lock, flags);
+    return n;
+}
+
 pid_t proc_fork() {
     struct proc *parent = curthread->proc;
     if (!parent) {
         return -EINVAL;
     }
 
+    if (parent->cred.ruid != 0 && parent->cred.euid != 0 &&
+        count_procs(parent->cred.ruid) >= parent->rlim[RLIMIT_NPROC].cur) {
+        return -EAGAIN;
+    }
     struct proc *child = proc_alloc(parent->name);
     if (!child) {
         return -ENOMEM;
@@ -678,4 +698,71 @@ pid_t proc_getpgid(pid_t pid) {
     pid_t pgid = p ? p->pgid : -ESRCH;
     spin_unlock_irqrestore(&sched_lock, flags);
     return pgid;
+}
+
+/*
+ * resource limits
+ */
+
+#define MIB (1ULL << 24)
+
+void rlimit_init(struct proc *p) {
+    for (int i = 0; i < RLIM_NLIMITS; i++) {
+        p->rlim[i] = (struct rlimit64){RLIM_INFINITY, RLIM_INFINITY};
+    }
+    p->rlim[RLIMIT_STACK] = (struct rlimit64){8 * MIB, RLIM_INFINITY};
+    p->rlim[RLIMIT_CORE] = (struct rlimit64){0, RLIM_INFINITY};
+    p->rlim[RLIMIT_NPROC] = (struct rlimit64){4096, 4096};
+    p->rlim[RLIMIT_NOFILE] = (struct rlimit64){PROC_FD_MAX, PROC_FD_MAX};
+    p->rlim[RLIMIT_MEMLOCK] = (struct rlimit64){8 * MIB, 8 * MIB};
+    p->rlim[13] = (struct rlimit64){0, 0}; // RLIMIT_NICE
+    p->rlim[14] = (struct rlimit64){0, 0}; // RLIMIT_RTPRIO
+}
+
+uint64_t rlimit_cur(int which) { return curproc()->rlim[which].cur; }
+
+static int may_limit(struct proc *self, struct proc *q) {
+    struct cred *a = &self->cred;
+    struct cred *b = &q->cred;
+    return a->euid == 0 ||
+           (a->ruid == b->ruid && a->ruid == b->euid && a->ruid == b->suid &&
+            a->rgid == b->rgid && a->rgid == b->egid && a->rgid == b->sgid);
+}
+
+long sys_prlimit64(long pid, long which, const struct rlimit64 *unew,
+                   struct rlimit64 *uold) {
+    if (which < 0 || which >= RLIM_NLIMITS) {
+        return -EINVAL;
+    }
+    struct rlimit64 nl;
+    if (unew && copy_from_user(&nl, unew, sizeof(nl)) != 0) {
+        return -EFAULT;
+    }
+    if (unew && nl.cur > nl.max) {
+        return -EINVAL;
+    }
+    struct proc *self = curproc();
+    uint64_t flags = spin_lock_irqsave(&sched_lock);
+    struct proc *q = pid ? proc_find_locked((pid_t)pid) : self;
+    long err = 0;
+    if (!q) {
+        err = -ESRCH;
+    } else if (q != self && !may_limit(self, q)) {
+        err = -EPERM;
+    }
+    struct rlimit64 old = q ? q->rlim[which] : (struct rlimit64){0};
+    if (!err && unew) {
+        if (nl.max > old.max && self->cred.euid != 0) {
+            err = -EPERM;
+        } else if (which == RLIMIT_NOFILE && nl.max > PROC_FD_MAX) {
+            err = -EPERM;
+        } else {
+            q->rlim[which] = nl;
+        }
+    }
+    spin_unlock_irqrestore(&sched_lock, flags);
+    if (!err && uold && copy_to_user(uold, &old, sizeof(old)) != 0) {
+        err = -EFAULT;
+    }
+    return err;
 }

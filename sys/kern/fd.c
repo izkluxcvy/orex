@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fd.h>
 #include <proc.h>
+#include <resource.h>
 #include <signal.h>
 #include <thread.h>
 #include <uaccess.h>
@@ -14,12 +15,12 @@ static_assert(O_CLOEXEC == 02000000 && O_CLOFORK == 040000000,
 
 struct file *fd_get(long fd) {
     struct thread *t = curthread;
-    struct proc   *p = curproc();
+    struct proc *p = curproc();
     if (fd < 0 || fd >= PROC_FD_MAX || t->nborrowed == THREAD_BORROW_MAX) {
         return nullptr;
     }
-    uint64_t     flags = spin_lock_irqsave(&p->files_lock);
-    struct file *f     = p->fds[fd];
+    uint64_t flags = spin_lock_irqsave(&p->files_lock);
+    struct file *f = p->fds[fd];
     if (f) {
         file_ref(f);
         t->borrowed[t->nborrowed++] = f;
@@ -41,11 +42,12 @@ struct file *fd_get_io(long fd) {
 }
 
 int fd_install(struct file *f, long min, int fdflags) {
-    struct proc *p     = curproc();
-    uint64_t     flags = spin_lock_irqsave(&p->files_lock);
-    for (long fd = min; fd < PROC_FD_MAX; fd++) {
+    struct proc *p = curproc();
+    long max = (long)p->rlim[RLIMIT_NOFILE].cur;
+    uint64_t flags = spin_lock_irqsave(&p->files_lock);
+    for (long fd = min; fd < max && fd < PROC_FD_MAX; fd++) {
         if (!p->fds[fd]) {
-            p->fds[fd]      = f;
+            p->fds[fd] = f;
             p->fd_flags[fd] = (uint8_t)fdflags;
             spin_unlock_irqrestore(&p->files_lock, flags);
             return (int)fd;
@@ -56,10 +58,10 @@ int fd_install(struct file *f, long min, int fdflags) {
 }
 
 static struct file *fd_take(struct proc *p, long fd) {
-    uint64_t     flags = spin_lock_irqsave(&p->files_lock);
-    struct file *f     = p->fds[fd];
-    p->fds[fd]         = nullptr;
-    p->fd_flags[fd]    = 0;
+    uint64_t flags = spin_lock_irqsave(&p->files_lock);
+    struct file *f = p->fds[fd];
+    p->fds[fd] = nullptr;
+    p->fd_flags[fd] = 0;
     spin_unlock_irqrestore(&p->files_lock, flags);
     return f;
 }
@@ -97,7 +99,7 @@ void fd_fork(struct proc *child, struct proc *parent) {
     uint64_t flags = spin_lock_irqsave(&parent->files_lock);
     for (int fd = 0; fd < PROC_FD_MAX; fd++) {
         if (parent->fds[fd] && !(parent->fd_flags[fd] & FD_CLOFORK)) {
-            child->fds[fd]      = file_ref(parent->fds[fd]);
+            child->fds[fd] = file_ref(parent->fds[fd]);
             child->fd_flags[fd] = parent->fd_flags[fd];
         }
     }
@@ -134,7 +136,7 @@ long sys_write(long fd, const void *buf, long n) {
 #define PIPE_BUF_ATOMIC 512
 
 struct iovec {
-    void  *base;
+    void *base;
     size_t len;
 };
 
@@ -166,12 +168,12 @@ long sys_readv(long fd, const void *uiov, long count) {
         return -EBADF;
     }
     size_t total;
-    long   err = iov_check(uiov, count, 0, &total);
+    long err = iov_check(uiov, count, 0, &total);
     if (err) {
         return err;
     }
-    const struct iovec *iov  = uiov;
-    long                done = 0;
+    const struct iovec *iov = uiov;
+    long done = 0;
     for (long i = 0; i < count; i++) {
         struct iovec v;
         if (copy_from_user(&v, &iov[i], sizeof(v)) != 0) {
@@ -195,15 +197,15 @@ long sys_writev(long fd, const void *uiov, long count) {
         return -EBADF;
     }
     size_t total;
-    long   err = iov_check(uiov, count, 1, &total);
+    long err = iov_check(uiov, count, 1, &total);
     if (err) {
         return err;
     }
     const struct iovec *iov = uiov;
-    long                done;
+    long done;
 
     if (total <= PIPE_BUF_ATOMIC) {
-        char   buf[PIPE_BUF_ATOMIC];
+        char buf[PIPE_BUF_ATOMIC];
         size_t at = 0;
         for (long i = 0; i < count; i++) {
             struct iovec v;
@@ -215,7 +217,7 @@ long sys_writev(long fd, const void *uiov, long count) {
             at += v.len;
         }
         curthread->uaccess_kernel = 1;
-        done                      = at ? f->ops->write(f, buf, at) : 0;
+        done = at ? f->ops->write(f, buf, at) : 0;
         curthread->uaccess_kernel = 0;
     } else {
         done = 0;
@@ -261,10 +263,10 @@ static long block_at(struct file *f, void *buf, long n, long off, int write) {
         return -EINVAL;
     }
     long saved = f->offset;
-    f->offset  = off;
-    long r     = write ? f->ops->write(f, buf, (size_t)n)
-                       : f->ops->read(f, buf, (size_t)n);
-    f->offset  = saved;
+    f->offset = off;
+    long r = write ? f->ops->write(f, buf, (size_t)n)
+                   : f->ops->read(f, buf, (size_t)n);
+    f->offset = saved;
     return r;
 }
 
@@ -274,7 +276,7 @@ static int is_block(struct file *f) {
 
 long sys_pread64(long fd, void *buf, long n, long off) {
     struct file *f = fd_get_io(fd);
-    long         err;
+    long err;
     if (!f || (f->flags & O_ACCMODE) == O_WRONLY) {
         return -EBADF;
     }
@@ -297,7 +299,7 @@ long sys_pread64(long fd, void *buf, long n, long off) {
 
 long sys_pwrite64(long fd, const void *buf, long n, long off) {
     struct file *f = fd_get_io(fd);
-    long         err;
+    long err;
     if (!f || (f->flags & O_ACCMODE) == O_RDONLY) {
         return -EBADF;
     }
@@ -374,7 +376,8 @@ long sys_dup(long fd) {
 
 long sys_dup3(long fd, long nfd, long flags, int allow_same) {
     struct file *f = fd_get(fd);
-    if (!f || nfd < 0 || nfd >= PROC_FD_MAX) {
+    if (!f || nfd < 0 || nfd >= PROC_FD_MAX ||
+        (uint64_t)nfd >= curproc()->rlim[RLIMIT_NOFILE].cur) {
         return -EBADF;
     }
     if (fd == nfd) {
@@ -385,9 +388,9 @@ long sys_dup3(long fd, long nfd, long flags, int allow_same) {
     }
     struct proc *p = curproc();
     file_ref(f);
-    uint64_t     lf  = spin_lock_irqsave(&p->files_lock);
+    uint64_t lf = spin_lock_irqsave(&p->files_lock);
     struct file *old = p->fds[nfd];
-    p->fds[nfd]      = f;
+    p->fds[nfd] = f;
     p->fd_flags[nfd] = (uint8_t)fd_flags_of(flags);
     spin_unlock_irqrestore(&p->files_lock, lf);
     if (old) {
@@ -406,7 +409,8 @@ long sys_fcntl(long fd, long cmd, long arg) {
     case F_DUPFD:
     case F_DUPFD_CLOEXEC:
     case F_DUPFD_CLOFORK: {
-        if (arg < 0 || arg >= PROC_FD_MAX) {
+        if (arg < 0 || arg >= PROC_FD_MAX ||
+            (uint64_t)arg >= p->rlim[RLIMIT_NOFILE].cur) {
             return -EINVAL;
         }
         int nfd = fd_install(file_ref(f), arg,
@@ -441,7 +445,7 @@ long sys_pipe2(int *ufds, long flags) {
         return -EINVAL;
     }
     struct file *ends[2];
-    int          err = pipe_create(ends);
+    int err = pipe_create(ends);
     if (err) {
         return err;
     }

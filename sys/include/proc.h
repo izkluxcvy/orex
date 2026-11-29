@@ -5,6 +5,7 @@
 
 #include <cred.h>
 #include <ktime.h>
+#include <resource.h>
 #include <signal.h>
 #include <spinlock.h>
 #include <vfs.h>
@@ -76,6 +77,7 @@ struct proc {
     struct vnode *cwd;
     struct cred cred;
     uint32_t umask;
+    struct rlimit64 rlim[RLIM_NLIMITS];
 
     struct proc *parent;
     struct proc *children;
