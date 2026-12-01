@@ -1,0 +1,66 @@
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <syscall.h>
+
+pid_t setsid() { return (pid_t)__syscall_ret(__syscall0(SYS_setsid)); }
+
+pid_t getsid(pid_t pid) {
+    return (pid_t)__syscall_ret(__syscall1(SYS_getsid, pid));
+}
+
+static int search(const char *dir, const struct stat *want, char *buf,
+                  size_t size) {
+    DIR *d = opendir(dir);
+    if (!d) {
+        return -1;
+    }
+    struct dirent *de;
+    int found = -1;
+    while ((de = readdir(d))) {
+        char path[PATH_MAX];
+        struct stat st;
+        snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
+        if (de->d_name[0] != '.' && stat(path, &st) == 0 &&
+            S_ISCHR(st.st_mode) && st.st_rdev == want->st_rdev &&
+            st.st_ino == want->st_ino) {
+            found = strlen(path) < size ? (strcpy(buf, path), 0) : ERANGE;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+int ttyname_r(int fd, char *buf, size_t size) {
+    struct stat st;
+    if (!isatty(fd)) {
+        return errno;
+    }
+    if (fstat(fd, &st) != 0) {
+        return errno;
+    }
+    int r = search("/dev/pts", &st, buf, size);
+    if (r < 0) {
+        r = search("/dev", &st, buf, size);
+    }
+    return r < 0 ? ENOTTY : r;
+}
+
+char *ttyname(int fd) {
+    static char buf[32];
+    int err = ttyname_r(fd, buf, sizeof(buf));
+    if (err) {
+        errno = err;
+        return nullptr;
+    }
+    return buf;
+}
