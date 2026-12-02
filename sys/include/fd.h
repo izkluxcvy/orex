@@ -37,7 +37,8 @@ static inline int fd_flags_of(long oflags) {
 
 struct file *fd_get(long fd);
 struct file *fd_get_io(long fd);
-void         fd_return_borrowed();
+struct file *fd_peek(long fd);
+void fd_return_borrowed();
 
 int fd_install(struct file *f, long min, int fdflags);
 
@@ -59,3 +60,11 @@ long sys_dup(long fd);
 long sys_dup3(long fd, long nfd, long flags, int allow_same);
 long sys_fcntl(long fd, long cmd, long arg);
 long sys_pipe2(int *ufds, long flags);
+
+struct k_timespec;
+long sys_poll(void *ufds, long nfds, long timeout_ms);
+long sys_ppoll(void *ufds, long nfds, const struct k_timespec *uts,
+               const uint64_t *umask, long setsize);
+long sys_select(long nfds, void *urd, void *uwr, void *uex, void *utv);
+long sys_pselect6(long nfds, void *urd, void *uwr, void *uex,
+                  const struct k_timespec *uts, const void *usig);

@@ -738,10 +738,16 @@ static long vnode_file_write(struct file *f, const void *buf, size_t n) {
 
 static long vnode_file_size(struct file *f) { return (long)f->vnode->size; }
 
+static int vnode_file_poll(struct file *f) {
+    (void)f;
+    return POLLIN | POLLOUT;
+}
+
 static const struct file_ops vnode_file_ops = {
     .read = vnode_file_read,
     .write = vnode_file_write,
     .size = vnode_file_size,
+    .poll = vnode_file_poll,
 };
 
 static void new_owner(struct vnode *dir, uint32_t *uid, uint32_t *gid) {

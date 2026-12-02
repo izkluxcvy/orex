@@ -11,8 +11,8 @@ struct proc;
 #define NCCS 19
 struct termios {
     uint32_t c_iflag, c_oflag, c_cflag, c_lflag;
-    uint8_t  c_line;
-    uint8_t  c_cc[NCCS];
+    uint8_t c_line;
+    uint8_t c_cc[NCCS];
 };
 
 struct winsize {
@@ -26,38 +26,39 @@ struct winsize {
 struct tty {
     struct termios t;
     struct winsize ws;
-    int            session;
-    int            pgrp;
+    int session;
+    int pgrp;
 
-    char   line[TTY_LINE];
+    char line[TTY_LINE];
     size_t line_len;
-    char   in[TTY_BUF];
+    char in[TTY_BUF];
     size_t in_head, in_len;
     size_t eol[TTY_EOLS];
     size_t eol_head, eol_count;
-    int    lnext;
-    int    out_stopped;
-    int    hungup;
+    int lnext;
+    int out_stopped;
+    int hungup;
 
     struct waitq readers, writers;
 
     size_t (*output)(struct tty *tty, const char *p, size_t n);
     void *priv;
-    int   index;
+    int index;
 };
 
 struct tty *tty_console(void);
 struct tty *tty_fb(void);
-void        tty_console_select(const char *name);
+void tty_console_select(const char *name);
 struct tty *tty_serial(void);
-void        tty_init(struct tty *tty,
-                     size_t (*output)(struct tty *, const char *, size_t));
+void tty_init(struct tty *tty,
+              size_t (*output)(struct tty *, const char *, size_t));
 
 void tty_input(struct tty *tty, char c);
 void tty_input_locked(struct tty *tty, char c);
 long tty_read(struct tty *tty, void *buf, size_t n, int nonblock);
 long tty_write(struct tty *tty, const void *buf, size_t n, int nonblock);
 long tty_ioctl(struct tty *tty, struct file *f, unsigned long req, void *arg);
+int tty_poll_locked(struct tty *t);
 void tty_hangup_locked(struct tty *tty);
 
 void tty_opened(struct tty *tty, int flags);

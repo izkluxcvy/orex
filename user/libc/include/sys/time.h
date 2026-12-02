@@ -51,6 +51,8 @@ int setitimer(int which, const struct itimerval *__restrict value,
               struct itimerval *__restrict old);
 int utimes(const char *path, const struct timeval times[2]);
 
+#include <sys/select.h>
+
 #ifdef __cplusplus
 }
 #endif

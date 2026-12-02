@@ -13,6 +13,10 @@ static_assert(O_CLOEXEC == 02000000 && O_CLOFORK == 040000000,
               "fd_flags_of has these bits");
 #include <vfs.h>
 
+struct file *fd_peek(long fd) {
+    return fd < 0 || fd >= PROC_FD_MAX ? nullptr : curproc()->fds[fd];
+}
+
 struct file *fd_get(long fd) {
     struct thread *t = curthread;
     struct proc *p = curproc();

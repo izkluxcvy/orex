@@ -18,7 +18,10 @@
 
 static struct tty console;
 
-static void wake(struct waitq *wq) { waitq_wakeup_all(wq); }
+static void wake(struct waitq *wq) {
+    waitq_wakeup_all(wq);
+    poll_wakeup();
+}
 
 void console_size(int *rows, int *cols);
 
@@ -38,24 +41,24 @@ static size_t console_output(struct tty *t, const char *p, size_t n) {
 void tty_init(struct tty *t,
               size_t (*output)(struct tty *, const char *, size_t)) {
     *t = (struct tty){
-        .t      = {.c_iflag = ICRNL | IXON,
-                   .c_oflag = OPOST | ONLCR,
-                   .c_cflag = B38400 | CS8 | CREAD | HUPCL,
-                   .c_lflag = ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL |
-                              ECHOKE | IEXTEN,
-                   .c_cc    = {[VINTR]    = CTRL('C'),
-                               [VQUIT]    = CTRL('\\'),
-                               [VERASE]   = 0x7f,
-                               [VKILL]    = CTRL('U'),
-                               [VEOF]     = CTRL('D'),
-                               [VMIN]     = 1,
-                               [VSTART]   = CTRL('Q'),
-                               [VSTOP]    = CTRL('S'),
-                               [VSUSP]    = CTRL('Z'),
-                               [VREPRINT] = CTRL('R'),
-                               [VWERASE]  = CTRL('W'),
-                               [VLNEXT]   = CTRL('V')}},
-        .ws     = {.ws_row = 24, .ws_col = 80},
+        .t = {.c_iflag = ICRNL | IXON,
+              .c_oflag = OPOST | ONLCR,
+              .c_cflag = B38400 | CS8 | CREAD | HUPCL,
+              .c_lflag = ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL |
+                         ECHOKE | IEXTEN,
+              .c_cc = {[VINTR] = CTRL('C'),
+                       [VQUIT] = CTRL('\\'),
+                       [VERASE] = 0x7f,
+                       [VKILL] = CTRL('U'),
+                       [VEOF] = CTRL('D'),
+                       [VMIN] = 1,
+                       [VSTART] = CTRL('Q'),
+                       [VSTOP] = CTRL('S'),
+                       [VSUSP] = CTRL('Z'),
+                       [VREPRINT] = CTRL('R'),
+                       [VWERASE] = CTRL('W'),
+                       [VLNEXT] = CTRL('V')}},
+        .ws = {.ws_row = 24, .ws_col = 80},
         .output = output,
     };
     waitq_init(&t->readers);
@@ -104,7 +107,7 @@ static size_t post(struct tty *t, char c, char out[2]) {
 
 static void echo(struct tty *t, const char *p, size_t n) {
     for (size_t i = 0; i < n; i++) {
-        char   b[2];
+        char b[2];
         size_t k = post(t, p[i], b);
         t->output(t, b, k);
     }
@@ -173,8 +176,8 @@ static void signal_fg(struct tty *t, int sig) {
 
 void tty_input_locked(struct tty *t, char ch) {
     unsigned char c = (unsigned char)ch;
-    uint32_t      i = t->t.c_iflag;
-    uint32_t      l = t->t.c_lflag;
+    uint32_t i = t->t.c_iflag;
+    uint32_t l = t->t.c_lflag;
     if (i & ISTRIP) {
         c &= 0x7f;
     }
@@ -318,13 +321,13 @@ static long job_check(struct tty *t, int sig) {
 
 static void acquire(struct tty *t, struct proc *p) {
     t->session = p->sid;
-    t->pgrp    = p->pgid;
-    p->ctty    = t;
+    t->pgrp = p->pgid;
+    p->ctty = t;
 }
 
 void tty_opened(struct tty *t, int flags) {
-    struct proc *p     = curproc();
-    uint64_t     lflag = spin_lock_irqsave(&sched_lock);
+    struct proc *p = curproc();
+    uint64_t lflag = spin_lock_irqsave(&sched_lock);
     if (!(flags & O_NOCTTY) && p->sid == p->pid && !p->ctty && !t->session &&
         !t->hungup) {
         acquire(t, p);
@@ -369,7 +372,7 @@ void tty_hangup_locked(struct tty *t) {
 static size_t take(struct tty *t, char *out, size_t n) {
     size_t k = 0;
     for (; k < n && t->in_len; k++) {
-        out[k]     = t->in[t->in_head];
+        out[k] = t->in[t->in_head];
         t->in_head = (t->in_head + 1) % TTY_BUF;
         t->in_len--;
     }
@@ -394,8 +397,8 @@ long tty_read(struct tty *t, void *ubuf, size_t n, int nonblock) {
         n = sizeof(buf);
     }
     uint64_t flags = spin_lock_irqsave(&sched_lock);
-    long     ret   = 0;
-    size_t   got   = 0;
+    long ret = 0;
+    size_t got = 0;
 
     while (1) {
         if ((ret = job_check(t, SIGTTIN)) != 0) {
@@ -404,7 +407,7 @@ long tty_read(struct tty *t, void *ubuf, size_t n, int nonblock) {
         if (t->t.c_lflag & ICANON) {
             if (t->eol_count) {
                 size_t *len = &t->eol[t->eol_head];
-                got         = take(t, buf, n < *len ? n : *len);
+                got = take(t, buf, n < *len ? n : *len);
                 *len -= got;
                 if (!*len) {
                     t->eol_head = (t->eol_head + 1) % TTY_EOLS;
@@ -419,7 +422,7 @@ long tty_read(struct tty *t, void *ubuf, size_t n, int nonblock) {
             continue;
         }
 
-        size_t   min  = t->t.c_cc[VMIN];
+        size_t min = t->t.c_cc[VMIN];
         uint64_t time = (uint64_t)t->t.c_cc[VTIME] * 100'000'000;
         if ((!min && !time) || (min && t->in_len >= (min < n ? min : n)) ||
             (!min && t->in_len)) {
@@ -448,8 +451,8 @@ out:
 
 static long write_chunk(struct tty *t, const char *p, size_t n, int nonblock) {
     uint64_t flags = spin_lock_irqsave(&sched_lock);
-    size_t   done  = 0;
-    long     ret   = 0;
+    size_t done = 0;
+    long ret = 0;
     if (t->hungup) {
         ret = -EIO;
         goto out;
@@ -458,8 +461,8 @@ static long write_chunk(struct tty *t, const char *p, size_t n, int nonblock) {
         goto out;
     }
     while (done < n) {
-        char   b[2];
-        size_t k   = post(t, p[done], b);
+        char b[2];
+        size_t k = post(t, p[done], b);
         size_t put = 0;
         while (put < k) {
             if (t->hungup) {
@@ -489,9 +492,9 @@ out:
 }
 
 long tty_write(struct tty *t, const void *ubuf, size_t n, int nonblock) {
-    char   chunk[256];
+    char chunk[256];
     size_t done = 0;
-    long   ret  = 0;
+    long ret = 0;
     while (done < n) {
         size_t k = n - done < sizeof(chunk) ? n - done : sizeof(chunk);
         if (copy_from_user(chunk, (const char *)ubuf + done, k) != 0) {
@@ -524,7 +527,7 @@ static int in_session(struct tty *t, pid_t pgrp) {
 
 static void set_termios(struct tty *t, const struct termios *nt, int flush) {
     int was_canon = t->t.c_lflag & ICANON;
-    t->t          = *nt;
+    t->t = *nt;
     if (flush) {
         flush_input(t);
     }
@@ -534,7 +537,7 @@ static void set_termios(struct tty *t, const struct termios *nt, int flush) {
         }
         t->line_len = t->eol_count = 0;
     } else if (!was_canon && (nt->c_lflag & ICANON) && t->in_len) {
-        t->eol[0]   = t->in_len;
+        t->eol[0] = t->in_len;
         t->eol_head = 0, t->eol_count = 1;
     }
     wake(&t->readers);
@@ -542,12 +545,12 @@ static void set_termios(struct tty *t, const struct termios *nt, int flush) {
 
 long tty_ioctl(struct tty *t, struct file *f, unsigned long req, void *arg) {
     (void)f;
-    struct proc   *p = curproc();
+    struct proc *p = curproc();
     struct termios nt;
     struct winsize ws;
-    int            val = 0;
-    long           ret = 0;
-    uint64_t       flags;
+    int val = 0;
+    long ret = 0;
+    uint64_t flags;
 
     switch (req) {
     case TCSETS:
@@ -681,4 +684,15 @@ long tty_ioctl(struct tty *t, struct file *f, unsigned long req, void *arg) {
         return copy_to_user(arg, &val, sizeof(val));
     }
     return 0;
+}
+
+int tty_poll_locked(struct tty *t) {
+    if (t->hungup) {
+        return POLLIN | POLLHUP;
+    }
+    int canon = t->t.c_lflag & ICANON;
+    size_t need =
+        !canon && !t->t.c_cc[VTIME] && t->t.c_cc[VMIN] ? t->t.c_cc[VMIN] : 1;
+    int in = canon ? t->eol_count > 0 : t->in_len >= need;
+    return in ? POLLIN : 0;
 }

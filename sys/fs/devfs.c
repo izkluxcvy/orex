@@ -33,10 +33,16 @@ static long tty_file_ioctl(struct file *f, unsigned long req, void *arg) {
     return tty_ioctl(f->data, f, req, arg);
 }
 
+static int tty_file_poll(struct file *f) {
+    struct tty *t = f->data;
+    return tty_poll_locked(t) | (t->hungup || t->out_stopped ? 0 : POLLOUT);
+}
+
 static const struct file_ops tty_ops = {
-    .read  = tty_file_read,
+    .read = tty_file_read,
     .write = tty_file_write,
     .ioctl = tty_file_ioctl,
+    .poll = tty_file_poll,
 };
 
 static int open_tty(struct tty *t, int flags, struct file **out) {
@@ -48,7 +54,7 @@ static int open_tty(struct tty *t, int flags, struct file **out) {
 }
 
 struct file *vfs_console() {
-    struct file  *f    = file_new(&tty_ops, O_RDWR, tty_console());
+    struct file *f = file_new(&tty_ops, O_RDWR, tty_console());
     struct vnode *root = vfs_root();
     if (f && vfs_lookup(root, "/dev/console", VFS_FOLLOW, &f->vnode) != 0) {
         f->vnode = nullptr;
@@ -94,7 +100,7 @@ static long full_write(struct file *f, const void *buf, size_t n) {
 }
 
 static long fill_read(void *ubuf, size_t n, int random) {
-    char   chunk[256];
+    char chunk[256];
     size_t done = 0;
     (void)random;
     memset(chunk, 0, sizeof(chunk));
@@ -141,9 +147,9 @@ static int full_open(int flags, struct file **out) {
 
 struct device {
     const char *name;
-    uint32_t    mode;
-    uint32_t    gid;
-    uint64_t    rdev;
+    uint32_t mode;
+    uint32_t gid;
+    uint64_t rdev;
     int (*open)(int flags, struct file **out);
 };
 
@@ -203,7 +209,7 @@ static void set_name(struct vfs_dirent *out, const char *s) {
 static int devfs_readdir(struct vnode *dir, uint64_t *pos,
                          struct vfs_dirent *out) {
     if (*pos < 2) {
-        out->ino  = *pos == 0 ? dir->ino : ROOT_INO;
+        out->ino = *pos == 0 ? dir->ino : ROOT_INO;
         out->type = DT_DIR;
         set_name(out, *pos == 0 ? "." : "..");
         (*pos)++;
@@ -211,11 +217,11 @@ static int devfs_readdir(struct vnode *dir, uint64_t *pos,
     }
     uint64_t i = *pos - 2;
     if (i < NDEV) {
-        out->ino  = i + 2;
+        out->ino = i + 2;
         out->type = DT_CHR;
         set_name(out, devices[i].name);
     } else if (blk_at((int)(i - NDEV))) {
-        out->ino  = BLK_INO + (i - NDEV);
+        out->ino = BLK_INO + (i - NDEV);
         out->type = DT_BLK;
         set_name(out, blk_at((int)(i - NDEV))->name);
     } else {
@@ -230,17 +236,17 @@ static uint64_t booted;
 static int devfs_vget(struct fs *fs, uint64_t ino, struct vnode *vn) {
     (void)fs;
     vn->atime = vn->mtime = vn->ctime = booted;
-    vn->nlink                         = 1;
+    vn->nlink = 1;
     if (ino == ROOT_INO) {
-        vn->mode  = S_IFDIR | 0755;
+        vn->mode = S_IFDIR | 0755;
         vn->nlink = 2;
         return 0;
     }
     if (ino >= BLK_INO && blk_at((int)(ino - BLK_INO))) {
         struct blkdev *b = blk_at((int)(ino - BLK_INO));
-        vn->mode         = S_IFBLK | 0600;
-        vn->rdev         = DEV(b->whole ? 259 : 254, ino - BLK_INO);
-        vn->size         = b->sectors * 512;
+        vn->mode = S_IFBLK | 0600;
+        vn->rdev = DEV(b->whole ? 259 : 254, ino - BLK_INO);
+        vn->size = b->sectors * 512;
         return 0;
     }
     const struct device *d = dev_of(ino);
@@ -248,7 +254,7 @@ static int devfs_vget(struct fs *fs, uint64_t ino, struct vnode *vn) {
         return -ENOENT;
     }
     vn->mode = d->mode;
-    vn->gid  = d->gid;
+    vn->gid = d->gid;
     vn->rdev = d->rdev;
     return 0;
 }
@@ -262,11 +268,11 @@ struct blkdev *devfs_blkdev(struct vnode *vn) {
 }
 
 int devfs_open(struct vnode *vn, int flags, struct file **out) {
-    int                  err;
+    int err;
     const struct device *d = dev_of(vn->ino);
     if (vn->ino >= BLK_INO) {
         struct blkdev *b = blk_at((int)(vn->ino - BLK_INO));
-        err              = b ? blk_open(b, flags, out) : -ENOENT;
+        err = b ? blk_open(b, flags, out) : -ENOENT;
     } else {
         err = d ? d->open(flags, out) : -ENOENT;
     }
@@ -286,7 +292,7 @@ int devfs_open(struct vnode *vn, int flags, struct file **out) {
 }
 
 static const struct vnode_ops devfs_vops = {
-    .lookup  = devfs_lookup,
+    .lookup = devfs_lookup,
     .readdir = devfs_readdir,
 };
 
@@ -300,11 +306,11 @@ static const struct fs_ops devfs_ops = {
 
 struct fs *devfs_create() {
     struct fs *fs = kmalloc(sizeof(*fs));
-    booted        = (uint64_t)(time_real() / NSEC);
+    booted = (uint64_t)(time_real() / NSEC);
     if (fs) {
-        *fs = (struct fs){.ops      = &devfs_ops,
-                          .vops     = &devfs_vops,
-                          .name     = "devfs",
+        *fs = (struct fs){.ops = &devfs_ops,
+                          .vops = &devfs_vops,
+                          .name = "devfs",
                           .root_ino = ROOT_INO};
     }
     return fs;

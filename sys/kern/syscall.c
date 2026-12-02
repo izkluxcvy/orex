@@ -787,6 +787,16 @@ long syscall_dispatch(long nr, long a0, long a1, long a2, long a3, long a4,
         return sys_truncate((const char *)a0, a1);
     case SYS_ftruncate:
         return sys_ftruncate(a0, a1);
+    case SYS_poll:
+        return sys_poll((void *)a0, a1, a2);
+    case SYS_ppoll:
+        return sys_ppoll((void *)a0, a1, (const struct k_timespec *)a2,
+                         (const uint64_t *)a3, a4);
+    case SYS_select:
+        return sys_select(a0, (void *)a1, (void *)a2, (void *)a3, (void *)a4);
+    case SYS_pselect6:
+        return sys_pselect6(a0, (void *)a1, (void *)a2, (void *)a3,
+                            (const struct k_timespec *)a4, (const void *)a5);
     case SYS_statfs:
         return sys_statfs((const char *)a0, (struct k_statfs *)a1);
     case SYS_fstatfs:

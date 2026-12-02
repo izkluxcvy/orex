@@ -17,12 +17,12 @@
 #define PIPE_BUF  512
 
 struct pipe {
-    char          buf[PIPE_SIZE];
-    size_t        head, len;
-    struct mutex  rlock, wlock;
-    int           readers, writers;
-    unsigned      reader_opens, writer_opens;
-    struct waitq  can_read, can_write;
+    char buf[PIPE_SIZE];
+    size_t head, len;
+    struct mutex rlock, wlock;
+    int readers, writers;
+    unsigned reader_opens, writer_opens;
+    struct waitq can_read, can_write;
     struct vnode *fifo;
 };
 
@@ -33,7 +33,10 @@ static int is_writer(struct file *f) {
     return (f->flags & O_ACCMODE) != O_RDONLY;
 }
 
-static void wake(struct waitq *wq) { waitq_wakeup_all(wq); }
+static void wake(struct waitq *wq) {
+    waitq_wakeup_all(wq);
+    poll_wakeup();
+}
 
 static long wait_data(struct file *f, struct pipe *p, uint64_t *flags) {
     for (int intr = 0; p->len == 0 && p->writers > 0;) {
@@ -53,7 +56,7 @@ static long pipe_read(struct file *f, void *ubuf, size_t n) {
     }
     uint64_t flags;
     while (1) {
-        flags    = spin_lock_irqsave(&sched_lock);
+        flags = spin_lock_irqsave(&sched_lock);
         long err = wait_data(f, p, &flags);
         if (err) {
             return err;
@@ -67,12 +70,12 @@ static long pipe_read(struct file *f, void *ubuf, size_t n) {
         spin_unlock_irqrestore(&sched_lock, flags);
         mutex_unlock(&p->rlock);
     }
-    size_t head  = p->head;
+    size_t head = p->head;
     size_t avail = p->len < n ? p->len : n;
     spin_unlock_irqrestore(&sched_lock, flags);
 
     size_t got = 0;
-    long   err = 0;
+    long err = 0;
     while (got < avail) {
         size_t chunk =
             PIPE_SIZE - head < avail - got ? PIPE_SIZE - head : avail - got;
@@ -84,7 +87,7 @@ static long pipe_read(struct file *f, void *ubuf, size_t n) {
         got += chunk;
     }
 
-    flags   = spin_lock_irqsave(&sched_lock);
+    flags = spin_lock_irqsave(&sched_lock);
     p->head = (p->head + got) % PIPE_SIZE;
     p->len -= got;
     if (got) {
@@ -112,11 +115,11 @@ static long wait_room(struct file *f, struct pipe *p, size_t want,
 }
 
 static long pipe_write(struct file *f, const void *ubuf, size_t n) {
-    struct pipe *p    = f->data;
-    size_t       done = 0;
-    long         err  = 0;
+    struct pipe *p = f->data;
+    size_t done = 0;
+    long err = 0;
     while (done < n) {
-        size_t   want = n - done <= PIPE_BUF ? n - done : 1;
+        size_t want = n - done <= PIPE_BUF ? n - done : 1;
         uint64_t flags;
         while (1) {
             flags = spin_lock_irqsave(&sched_lock);
@@ -143,7 +146,7 @@ static long pipe_write(struct file *f, const void *ubuf, size_t n) {
         }
         size_t tail = (p->head + p->len) % PIPE_SIZE;
         size_t room = PIPE_SIZE - p->len;
-        size_t k    = room < n - done ? room : n - done;
+        size_t k = room < n - done ? room : n - done;
         spin_unlock_irqrestore(&sched_lock, flags);
 
         size_t put = 0;
@@ -174,9 +177,30 @@ static long pipe_write(struct file *f, const void *ubuf, size_t n) {
     return done ? (long)done : err;
 }
 
+static int pipe_poll(struct file *f) {
+    struct pipe *p = f->data;
+    int rev = 0;
+    if (is_reader(f)) {
+        if (p->len) {
+            rev |= POLLIN;
+        }
+        if (!p->writers && p->writer_opens) {
+            rev |= POLLHUP;
+        }
+    }
+    if (is_writer(f)) {
+        if (!p->readers) {
+            rev |= POLLERR;
+        } else if (PIPE_SIZE - p->len >= PIPE_BUF) {
+            rev |= POLLOUT;
+        }
+    }
+    return rev;
+}
+
 static void pipe_close(struct file *f) {
-    struct pipe *p     = f->data;
-    uint64_t     flags = spin_lock_irqsave(&sched_lock);
+    struct pipe *p = f->data;
+    uint64_t flags = spin_lock_irqsave(&sched_lock);
 
     if (is_reader(f)) {
         p->readers--;
@@ -198,8 +222,9 @@ static void pipe_close(struct file *f) {
 }
 
 static const struct file_ops pipe_ops = {
-    .read  = pipe_read,
+    .read = pipe_read,
     .write = pipe_write,
+    .poll = pipe_poll,
     .close = pipe_close,
 };
 
@@ -236,19 +261,19 @@ int pipe_create(struct file *out[2]) {
 
 int fifo_open(struct vnode *vn, int flags, struct file **out) {
     struct pipe *fresh = pipe_new();
-    struct file *f     = file_new(&pipe_ops, flags, nullptr);
+    struct file *f = file_new(&pipe_ops, flags, nullptr);
     if (!fresh || !f) {
         kfree(fresh);
         kfree(f);
         return -ENOMEM;
     }
-    int      acc = flags & O_ACCMODE;
-    int      err = 0;
-    uint64_t lf  = spin_lock_irqsave(&sched_lock);
+    int acc = flags & O_ACCMODE;
+    int err = 0;
+    uint64_t lf = spin_lock_irqsave(&sched_lock);
     if (!vn->fifo) {
-        vn->fifo    = fresh;
+        vn->fifo = fresh;
         fresh->fifo = vn;
-        fresh       = nullptr;
+        fresh = nullptr;
     }
     struct pipe *p = vn->fifo;
     if (acc == O_WRONLY && (flags & O_NONBLOCK) && !p->readers) {
@@ -266,11 +291,11 @@ int fifo_open(struct vnode *vn, int flags, struct file **out) {
             wake(&p->can_read);
         }
         if (!(flags & O_NONBLOCK) && acc != O_RDWR) {
-            int           reading = acc == O_RDONLY;
-            unsigned     *opens = reading ? &p->writer_opens : &p->reader_opens;
-            int          *other = reading ? &p->writers : &p->readers;
-            struct waitq *wq    = reading ? &p->can_read : &p->can_write;
-            unsigned      seen  = *opens;
+            int reading = acc == O_RDONLY;
+            unsigned *opens = reading ? &p->writer_opens : &p->reader_opens;
+            int *other = reading ? &p->writers : &p->readers;
+            struct waitq *wq = reading ? &p->can_read : &p->can_write;
+            unsigned seen = *opens;
             while (!*other && *opens == seen && !err) {
                 err = waitq_sleep_intr(wq) ? -ERESTARTSYS : 0;
             }
@@ -290,7 +315,7 @@ int fifo_open(struct vnode *vn, int flags, struct file **out) {
         }
     } else if (err && !p->readers && !p->writers) {
         vn->fifo = nullptr;
-        last     = 1;
+        last = 1;
     }
     spin_unlock_irqrestore(&sched_lock, lf);
     kfree(fresh);
@@ -302,6 +327,6 @@ int fifo_open(struct vnode *vn, int flags, struct file **out) {
         return err;
     }
     f->vnode = vnode_ref(vn);
-    *out     = f;
+    *out = f;
     return 0;
 }

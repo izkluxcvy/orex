@@ -80,8 +80,8 @@ struct vnode;
 
 struct vfs_dirent {
     uint64_t ino;
-    uint8_t  type;
-    char     name[NAME_MAX + 1];
+    uint8_t type;
+    char name[NAME_MAX + 1];
 };
 
 struct vnode_ops {
@@ -128,13 +128,13 @@ struct fs_ops {
 };
 
 struct fs {
-    const struct fs_ops    *ops;
+    const struct fs_ops *ops;
     const struct vnode_ops *vops;
-    const char             *name;
-    uint64_t                root_ino;
-    uint32_t                dev;
-    void                   *priv;
-    struct blkdev          *blk;
+    const char *name;
+    uint64_t root_ino;
+    uint32_t dev;
+    void *priv;
+    struct blkdev *blk;
 };
 
 struct file_ops {
@@ -148,12 +148,12 @@ struct file_ops {
 
 struct file {
     const struct file_ops *ops;
-    int                    refs;
-    int                    flags;
-    long                   offset;
-    void                  *data;
-    struct vnode          *vnode;
-    int                    owner;
+    int refs;
+    int flags;
+    long offset;
+    void *data;
+    struct vnode *vnode;
+    int owner;
 };
 
 struct mount;
@@ -161,27 +161,27 @@ struct pipe;
 struct vobj;
 
 struct vnode {
-    struct fs    *fs;
-    uint64_t      ino;
-    uint32_t      mode;
-    uint32_t      uid, gid;
-    uint32_t      nlink;
-    uint64_t      rdev;
-    uint64_t      size;
-    uint64_t      atime, mtime, ctime;
-    void         *priv;
-    int           refs;
+    struct fs *fs;
+    uint64_t ino;
+    uint32_t mode;
+    uint32_t uid, gid;
+    uint32_t nlink;
+    uint64_t rdev;
+    uint64_t size;
+    uint64_t atime, mtime, ctime;
+    void *priv;
+    int refs;
     struct mount *covered_by;
     struct mount *root_of;
-    struct pipe  *fifo;
-    struct vobj  *vobj;
+    struct pipe *fifo;
+    struct vobj *vobj;
     struct vnode *next;
 };
 
-int           vnode_get(struct fs *fs, uint64_t ino, struct vnode **out);
+int vnode_get(struct fs *fs, uint64_t ino, struct vnode **out);
 struct vnode *vnode_ref(struct vnode *vn);
-void          vnode_put(struct vnode *vn);
-long          vnode_read(struct vnode *vn, void *buf, size_t n, uint64_t off);
+void vnode_put(struct vnode *vn);
+long vnode_read(struct vnode *vn, void *buf, size_t n, uint64_t off);
 long vnode_write(struct vnode *vn, const void *buf, size_t n, uint64_t off);
 long vnode_read_user(struct vnode *vn, void *ubuf, size_t n, uint64_t off);
 long vnode_write_user(struct vnode *vn, const void *ubuf, size_t n,
@@ -192,34 +192,34 @@ int vfs_mount(const char *path, struct fs *fs);
 int vfs_umount(const char *path);
 int vfs_remount(const char *path, int ro);
 struct blkdev;
-int           vfs_blk_mounted(struct blkdev *dev);
+int vfs_blk_mounted(struct blkdev *dev);
 struct vnode *vfs_root();
 
 #define VFS_FOLLOW 1
 #define VFS_REAL   2
 
-int  vfs_lookup(struct vnode *base, const char *path, int flags,
-                struct vnode **out);
-int  vfs_open(struct vnode *base, const char *path, int flags, uint32_t mode,
-              struct file **out);
-int  vfs_open_vnode(struct vnode *vn, int flags, struct file **out);
-int  vfs_mkdir(struct vnode *base, const char *path, uint32_t mode);
-int  vfs_mknod(struct vnode *base, const char *path, uint32_t mode,
-               uint64_t rdev);
-int  vfs_symlink(const char *target, struct vnode *base, const char *path);
+int vfs_lookup(struct vnode *base, const char *path, int flags,
+               struct vnode **out);
+int vfs_open(struct vnode *base, const char *path, int flags, uint32_t mode,
+             struct file **out);
+int vfs_open_vnode(struct vnode *vn, int flags, struct file **out);
+int vfs_mkdir(struct vnode *base, const char *path, uint32_t mode);
+int vfs_mknod(struct vnode *base, const char *path, uint32_t mode,
+              uint64_t rdev);
+int vfs_symlink(const char *target, struct vnode *base, const char *path);
 long vfs_readlink(struct vnode *base, const char *path, char *buf, size_t n);
-int  vfs_link(struct vnode *obase, const char *opath, struct vnode *nbase,
-              const char *npath, int flags);
-int  vfs_rename(struct vnode *obase, const char *opath, struct vnode *nbase,
-                const char *npath, int flags);
-int  vfs_unlink(struct vnode *base, const char *path);
-int  vfs_rmdir(struct vnode *base, const char *path);
-int  vfs_access(struct vnode *base, const char *path, int mask, int flags);
-int  vfs_truncate(struct vnode *vn, int64_t size);
-int  vfs_fsync(struct vnode *vn);
+int vfs_link(struct vnode *obase, const char *opath, struct vnode *nbase,
+             const char *npath, int flags);
+int vfs_rename(struct vnode *obase, const char *opath, struct vnode *nbase,
+               const char *npath, int flags);
+int vfs_unlink(struct vnode *base, const char *path);
+int vfs_rmdir(struct vnode *base, const char *path);
+int vfs_access(struct vnode *base, const char *path, int mask, int flags);
+int vfs_truncate(struct vnode *vn, int64_t size);
+int vfs_fsync(struct vnode *vn);
 struct vobj *vfs_vobj(struct vnode *vn);
 
-int  vfs_chdir(struct vnode *dir);
+int vfs_chdir(struct vnode *dir);
 long vfs_getcwd(char *buf, size_t size);
 
 int vfs_permission(struct vnode *vn, int mask, int real);
@@ -250,13 +250,13 @@ struct stat {
     uint32_t st_gid;
     uint32_t pad0;
     uint64_t st_rdev;
-    int64_t  st_size;
-    int64_t  st_blksize;
-    int64_t  st_blocks;
+    int64_t st_size;
+    int64_t st_blksize;
+    int64_t st_blocks;
     uint64_t st_atime, st_atime_nsec;
     uint64_t st_mtime, st_mtime_nsec;
     uint64_t st_ctime, st_ctime_nsec;
-    int64_t  unused[3];
+    int64_t unused[3];
 };
 
 void vfs_stat(struct vnode *vn, struct stat *st);
@@ -265,7 +265,16 @@ struct file *vfs_console();
 
 struct file *file_new(const struct file_ops *ops, int flags, void *data);
 struct file *file_ref(struct file *f);
-void         file_unref(struct file *f);
+void file_unref(struct file *f);
 
 int pipe_create(struct file *out[2]);
 int fifo_open(struct vnode *vn, int flags, struct file **out);
+
+void poll_wakeup();
+
+#define POLLIN   0x001
+#define POLLPRI  0x002
+#define POLLOUT  0x004
+#define POLLERR  0x008
+#define POLLHUP  0x010
+#define POLLNVAL 0x020
