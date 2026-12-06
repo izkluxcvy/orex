@@ -174,6 +174,7 @@ struct vnode {
     struct mount *covered_by;
     struct mount *root_of;
     struct pipe *fifo;
+    struct lock *locks;
     struct vobj *vobj;
     struct vnode *next;
 };

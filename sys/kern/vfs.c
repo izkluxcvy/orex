@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <kmalloc.h>
 #include <ktime.h>
+#include <lock.h>
 #include <memcpy.h>
 #include <memmove.h>
 #include <memset.h>
@@ -57,6 +58,9 @@ void file_unref(struct file *f) {
     spin_unlock_irqrestore(&file_lock, flags);
 
     if (last) {
+        if (f->vnode && f->vnode->locks) {
+            lock_release_ofd(f);
+        }
         if (f->ops->close) {
             f->ops->close(f);
         }

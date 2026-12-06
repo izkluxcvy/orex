@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <fd.h>
+#include <lock.h>
 #include <proc.h>
 #include <resource.h>
 #include <signal.h>
@@ -71,7 +72,9 @@ static struct file *fd_take(struct proc *p, long fd) {
 }
 
 static void drop(struct proc *p, struct file *f) {
-    (void)p;
+    if (f->vnode && f->vnode->locks) {
+        lock_release(p, f->vnode);
+    }
     file_unref(f);
 }
 
@@ -403,6 +406,14 @@ long sys_dup3(long fd, long nfd, long flags, int allow_same) {
     return nfd;
 }
 
+long sys_flock(long fd, long op) {
+    struct file *f = fd_get(fd);
+    if (!f || (f->flags & O_PATH)) {
+        return -EBADF;
+    }
+    return lock_flock(f, (int)op);
+}
+
 long sys_fcntl(long fd, long cmd, long arg) {
     struct proc *p = curproc();
     struct file *f = fd_get(fd);
@@ -439,6 +450,16 @@ long sys_fcntl(long fd, long cmd, long arg) {
         }
         f->flags = (f->flags & ~O_SETTABLE) | ((int)arg & O_SETTABLE);
         return 0;
+    case F_GETLK:
+    case F_SETLK:
+    case F_SETLKW:
+    case F_OFD_GETLK:
+    case F_OFD_SETLK:
+    case F_OFD_SETLKW:
+        if (f->flags & O_PATH) {
+            return -EBADF;
+        }
+        return lock_fcntl(f, cmd, (struct flock *)arg);
     default:
         return -EINVAL;
     }

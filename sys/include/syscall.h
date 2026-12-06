@@ -68,6 +68,7 @@
 #define SYS_msgrcv                 70
 #define SYS_msgctl                 71
 #define SYS_fcntl                  72
+#define SYS_flock                  73
 #define SYS_fsync                  74
 #define SYS_fdatasync              75
 #define SYS_truncate               76

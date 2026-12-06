@@ -824,6 +824,8 @@ long syscall_dispatch(long nr, long a0, long a1, long a2, long a3, long a4,
                              (const struct k_timespec *)a2, a3);
     case SYS_fcntl:
         return sys_fcntl(a0, a1, a2);
+    case SYS_flock:
+        return sys_flock(a0, a1);
     case SYS_fsync:
     case SYS_fdatasync:
         return sys_fsync(a0);

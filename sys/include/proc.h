@@ -93,6 +93,7 @@ struct proc {
     int stopped, stop_sig;
     int stop_report, cont_report;
     struct waitq stop_wait;
+    struct proc *lock_blocker;
 
     uint64_t utime, stime;
     uint64_t cutime, cstime;
