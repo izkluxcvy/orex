@@ -26,7 +26,7 @@ static int out(struct sink *o, const char *p, size_t n) {
     o->count += n;
 
 #if WIDE
-    wchar_t *w[64];
+    wchar_t w[64];
     while (n) {
         size_t k = n < 64 ? n : 64;
         for (size_t i = 0; i < k; i++) {
