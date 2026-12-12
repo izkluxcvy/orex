@@ -30,7 +30,7 @@ ROOTFS_BLOCK = 1024
 
 LIB_OBJS := lib/crt0.o lib/ulib.o
 PROGS := init cat id ls fs share
-LIBC_PROGS := hello thr uni tac pf num std when tick lim walk sel pat lk users pw wio conv msg fp mt sf
+LIBC_PROGS := hello thr uni tac pf num std when tick lim walk sel pat lk users pw wio conv msg fp mt sf sysi
 
 LIBC := libc/libc.a
 CRT1 := libc/crt/crt1.o

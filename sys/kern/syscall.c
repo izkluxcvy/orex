@@ -478,6 +478,54 @@ static long sys_getcwd(char *ubuf, long size) {
     return len;
 }
 
+/*
+ * uname and statfs
+ */
+
+#define UTS_LEN 65
+
+struct utsname {
+    char sysname[UTS_LEN], nodename[UTS_LEN], release[UTS_LEN];
+    char version[UTS_LEN], machine[UTS_LEN], domainname[UTS_LEN];
+};
+
+static char hostname[UTS_LEN] = "orex";
+
+static void copy_name(char *dst, const char *src) {
+    size_t i = 0;
+    for (; src[i] && i < UTS_LEN - 1; i++) {
+        dst[i] = src[i];
+    }
+    dst[i] = '\0';
+}
+
+static long sys_uname(struct utsname *u) {
+    struct utsname n = {0};
+    copy_name(n.sysname, "orex");
+    copy_name(n.nodename, hostname);
+    copy_name(n.release, "0.1");
+    copy_name(n.version, "#1 " __DATE__);
+    copy_name(n.machine, "x86_64");
+    copy_name(n.domainname, "(none)");
+    return copy_to_user(u, &n, sizeof(n));
+}
+
+static long sys_sethostname(const char *uname, long len) {
+    char name[UTS_LEN];
+    if (curproc()->cred.euid != 0) {
+        return -EPERM;
+    }
+    if (len < 0 || len >= UTS_LEN) {
+        return -EINVAL;
+    }
+    if (copy_from_user(name, uname, (size_t)len) != 0) {
+        return -EFAULT;
+    }
+    name[len] = '\0';
+    copy_name(hostname, name);
+    return 0;
+}
+
 struct k_statfs {
     int64_t type, bsize, blocks, bfree, bavail, files, ffree;
     int32_t fsid[2];
@@ -622,6 +670,165 @@ static long do_execve(long dirfd, const char *upath, const char *const *uargv,
 static long sys_execve(const char *upath, const char *const *uargv,
                        const char *const *uenvp) {
     return do_execve(AT_FDCWD, upath, uargv, uenvp, 0);
+}
+
+/*
+ * scheduling
+ */
+
+struct k_sched_param {
+    int32_t priority;
+};
+
+static long sched_target_locked(long tid, struct thread **out, int change) {
+    struct thread *t = tid ? proc_find_thread_locked((pid_t)tid) : curthread;
+    *out = t;
+    if (!t) {
+        return -ESRCH;
+    }
+    struct cred *c = &curproc()->cred;
+    struct cred *o = &t->proc->cred;
+    if (change && c->euid != 0 && c->euid != o->ruid && c->euid != o->euid) {
+        return -EPERM;
+    }
+    return 0;
+}
+
+static long sched_target(long tid, int change) {
+    struct thread *t;
+    uint64_t f = spin_lock_irqsave(&sched_lock);
+    long err = sched_target_locked(tid, &t, change);
+    spin_unlock_irqrestore(&sched_lock, f);
+    return err;
+}
+
+static long sys_sched_setscheduler(long tid, long policy,
+                                   const struct k_sched_param *up, int keep) {
+    struct k_sched_param p;
+    struct thread *t;
+    if (tid < 0 || !up) {
+        return -EINVAL;
+    }
+    if (copy_from_user(&p, up, sizeof(p)) != 0) {
+        return -EFAULT;
+    }
+    uint64_t f = spin_lock_irqsave(&sched_lock);
+    long err = sched_target_locked(tid, &t, 1);
+    if (!err && keep) {
+        policy = t->policy;
+    }
+    if (err) {
+    } else if (policy != SCHED_OTHER && policy != SCHED_FIFO &&
+               policy != SCHED_RR) {
+        err = -EINVAL;
+    } else if (p.priority < sched_get_priority_min((int)policy) ||
+               p.priority > sched_get_priority_max((int)policy)) {
+        err = -EINVAL;
+    } else if (policy != SCHED_OTHER && curproc()->cred.euid != 0) {
+        err = -EPERM;
+    } else if (sched_setscheduler_locked(t, (int)policy, p.priority)) {
+        err = -EINVAL;
+    }
+    spin_unlock_irqrestore(&sched_lock, f);
+    if (!err) {
+        sched_preempt();
+    }
+    return err;
+}
+
+static long sys_sched_get(long tid, struct k_sched_param *up, int which) {
+    struct thread *t;
+    if (tid < 0) {
+        return -EINVAL;
+    }
+    uint64_t f = spin_lock_irqsave(&sched_lock);
+    long err = sched_target_locked(tid, &t, 0);
+    int policy = err ? 0 : t->policy;
+    int prio = err ? 0 : t->base_priority;
+    spin_unlock_irqrestore(&sched_lock, f);
+    if (err) {
+        return err;
+    }
+    if (which == 0) {
+        return policy;
+    }
+    struct k_sched_param p = {.priority = prio};
+    return copy_to_user(up, &p, sizeof(p));
+}
+
+static long sys_sched_affinity(long tid, unsigned long len, uint64_t *umask,
+                               int set) {
+    long err = tid < 0 ? -ESRCH : sched_target(tid, set);
+    if (err) {
+        return err;
+    }
+    uint64_t online = ncpu == 64 ? ~0ULL : (1ULL << ncpu) - 1;
+    if (set) {
+        uint64_t m = 0;
+        if (copy_from_user(&m, umask, len < 8 ? len : 8) != 0) {
+            return -EFAULT;
+        }
+        return m & online ? 0 : -EINVAL;
+    }
+    if (len < 8 || len % 8) {
+        return -EINVAL;
+    }
+    err = copy_to_user(umask, &online, 8);
+    return err ? err : 8;
+}
+
+static long sys_sched_rr_get_interval(long tid, struct k_timespec *uts) {
+    long err = sched_target(tid, 0);
+    if (err) {
+        return err;
+    }
+    struct k_timespec ts = {0, (int64_t)SCHED_QUANTUM * TICK_NS};
+    return copy_to_user(uts, &ts, sizeof(ts));
+}
+
+#define PRIO_PROCESS 0
+#define PRIO_PGRP    1
+#define PRIO_USER    2
+
+static long sys_priority(long which, long who, long nice, int set) {
+    struct proc *self = curproc();
+    long found = 0, best = -100, err = 0;
+    uint64_t f = spin_lock_irqsave(&sched_lock);
+    for (struct proc *p = proc_list; p; p = p->all_next) {
+        int match = which == PRIO_PROCESS ? p->pid == (who ? who : self->pid)
+                    : which == PRIO_PGRP  ? p->pgid == (who ? who : self->pgid)
+                    : which == PRIO_USER
+                        ? p->cred.ruid == (uid_t)(who ? who : self->cred.ruid)
+                        : -1;
+        if (match < 0) {
+            err = -EINVAL;
+            break;
+        }
+        if (!match || p->state != PROC_ALIVE) {
+            continue;
+        }
+        found = 1;
+        if (!set) {
+            best = 20 - p->nice > best ? 20 - p->nice : best;
+            continue;
+        }
+        if (self->cred.euid != 0 && self->cred.euid != p->cred.ruid &&
+            self->cred.euid != p->cred.euid) {
+            err = -EPERM;
+            continue;
+        }
+        int v = nice < -20 ? -20 : nice > 19 ? 19 : (int)nice;
+        if (v < p->nice && self->cred.euid != 0) {
+            err = -EACCES;
+            continue;
+        }
+        p->nice = v;
+    }
+    spin_unlock_irqrestore(&sched_lock, f);
+    if (err) {
+        return err;
+    }
+    return !found ? -ESRCH : set ? 0 : best;
 }
 
 long sys_mount(const char *src, const char *target, const char *type,
@@ -797,6 +1004,10 @@ long syscall_dispatch(long nr, long a0, long a1, long a2, long a3, long a4,
     case SYS_pselect6:
         return sys_pselect6(a0, (void *)a1, (void *)a2, (void *)a3,
                             (const struct k_timespec *)a4, (const void *)a5);
+    case SYS_uname:
+        return sys_uname((struct utsname *)a0);
+    case SYS_sethostname:
+        return sys_sethostname((const char *)a0, a1);
     case SYS_statfs:
         return sys_statfs((const char *)a0, (struct k_statfs *)a1);
     case SYS_fstatfs:
@@ -989,6 +1200,30 @@ long syscall_dispatch(long nr, long a0, long a1, long a2, long a3, long a4,
     case SYS_execveat:
         return do_execve(a0, (const char *)a1, (const char *const *)a2,
                          (const char *const *)a3, a4);
+    case SYS_sched_setscheduler:
+        return sys_sched_setscheduler(a0, a1, (const struct k_sched_param *)a2,
+                                      0);
+    case SYS_sched_setparam:
+        return sys_sched_setscheduler(a0, 0, (const struct k_sched_param *)a1,
+                                      1);
+    case SYS_sched_getscheduler:
+        return sys_sched_get(a0, nullptr, 0);
+    case SYS_sched_getparam:
+        return sys_sched_get(a0, (struct k_sched_param *)a1, 1);
+    case SYS_sched_get_priority_max:
+        return a0 >= 0 && a0 <= 2 ? sched_get_priority_max((int)a0) : -EINVAL;
+    case SYS_sched_get_priority_min:
+        return a0 >= 0 && a0 <= 2 ? sched_get_priority_min((int)a0) : -EINVAL;
+    case SYS_sched_rr_get_interval:
+        return sys_sched_rr_get_interval(a0, (struct k_timespec *)a1);
+    case SYS_sched_setaffinity:
+        return sys_sched_affinity(a0, (unsigned long)a1, (uint64_t *)a2, 1);
+    case SYS_sched_getaffinity:
+        return sys_sched_affinity(a0, (unsigned long)a1, (uint64_t *)a2, 0);
+    case SYS_getpriority:
+        return sys_priority(a0, a1, 0, 0);
+    case SYS_setpriority:
+        return sys_priority(a0, a1, a2, 1);
     case SYS_wait4:
         return sys_wait4(a0, (int *)a1, a2, (void *)a3);
     case SYS_waitid:

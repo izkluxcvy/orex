@@ -77,6 +77,7 @@ struct proc {
     struct vnode *cwd;
     struct cred cred;
     uint32_t umask;
+    int nice;
     struct rlimit64 rlim[RLIM_NLIMITS];
 
     struct proc *parent;

@@ -18,6 +18,7 @@ struct thread;
 int sched_get_priority_min(int policy);
 int sched_get_priority_max(int policy);
 int sched_setscheduler(struct thread *t, int policy, int priority);
+int sched_setscheduler_locked(struct thread *t, int policy, int priority);
 
 extern struct spinlock sched_lock;
 

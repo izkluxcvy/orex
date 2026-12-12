@@ -110,6 +110,7 @@ static void proc_start(struct proc *p, struct proc *parent) {
     p->ctty = parent->ctty;
     p->cwd = parent->cwd ? vnode_ref(parent->cwd) : nullptr;
     p->umask = parent->umask;
+    p->nice = parent->nice;
     if (parent == &proc0) {
         rlimit_init(p);
     } else {

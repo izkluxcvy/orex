@@ -87,7 +87,7 @@ void sched_set_priority(struct thread *t, int priority) {
     }
 }
 
-int sched_setscheduler(struct thread *t, int policy, int priority) {
+int sched_setscheduler_locked(struct thread *t, int policy, int priority) {
     if (policy != SCHED_OTHER && policy != SCHED_FIFO && policy != SCHED_RR) {
         return -1;
     }
@@ -97,14 +97,22 @@ int sched_setscheduler(struct thread *t, int policy, int priority) {
         return -1;
     }
 
-    uint64_t flags = spin_lock_irqsave(&sched_lock);
     t->policy = policy;
     t->base_priority = priority;
     mutex_pi_update(t);
+
+    return 0;
+}
+
+int sched_setscheduler(struct thread *t, int policy, int priority) {
+    uint64_t flags = spin_lock_irqsave(&sched_lock);
+    int r = sched_setscheduler_locked(t, policy, priority);
     spin_unlock_irqrestore(&sched_lock, flags);
 
-    sched_preempt();
-    return 0;
+    if (!r) {
+        sched_preempt();
+    }
+    return r;
 }
 
 static void runq_append(struct thread *t) {
