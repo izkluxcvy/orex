@@ -202,7 +202,8 @@ int pthread_join(pthread_t th, void **result) {
     pthread_testcancel();
     int tid;
     while ((tid = t->tid) != 0) {
-        if (__timedwait(&t->tid, tid, CLOCK_MONOTONIC, nullptr, 1) == EINVAL) {
+        if (__timedwait_p(&t->tid, tid, CLOCK_MONOTONIC, nullptr, 1, 1) ==
+            EINVAL) {
             return EINVAL;
         }
     }

@@ -20,5 +20,5 @@ int fcntl(int fd, int cmd, ...) {
         }
         return ex.type == F_OWNER_PGRP ? -ex.pid : ex.pid;
     }
-    return (int)__syscall_ret(__scp3(SYS_fcntl, fd, cmd, arg));
+    return (int)__syscall_ret(__syscall3(SYS_fcntl, fd, cmd, arg));
 }

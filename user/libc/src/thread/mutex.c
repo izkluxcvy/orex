@@ -130,7 +130,7 @@ void __pthread_robust_init(struct pthread *self) {
     self->robust.offset = (long)offsetof(pthread_mutex_t, __lock) -
                           (long)offsetof(pthread_mutex_t, __next);
     self->robust.pending = nullptr;
-    __syscall2(SYS_get_robust_list, (long)&self->robust, 24);
+    __syscall2(SYS_set_robust_list, (long)&self->robust, 24);
 }
 
 static void robust_link(struct pthread *self, pthread_mutex_t *m) {

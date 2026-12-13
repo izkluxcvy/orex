@@ -5,7 +5,7 @@
 
 void _Exit(int status) {
     while (1) {
-        __syscall1(SYS_exit, status);
+        __syscall1(SYS_exit_group, status);
     }
 }
 

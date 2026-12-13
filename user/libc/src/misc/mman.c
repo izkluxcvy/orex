@@ -73,7 +73,12 @@ int shm_open(const char *name, int oflag, mode_t mode) {
         errno = EINVAL;
         return -1;
     }
-    return open(path, oflag | O_NOFOLLOW | O_CLOEXEC, mode);
+    // return open(path, oflag | O_NOFOLLOW | O_CLOEXEC, mode);
+    int cs;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);
+    int fd = open(path, oflag | O_NOFOLLOW | O_CLOEXEC, mode);
+    pthread_setcancelstate(cs, nullptr);
+    return fd;
 }
 
 int shm_unlink(const char *name) {

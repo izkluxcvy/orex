@@ -25,7 +25,7 @@ int clock_nanosleep(clockid_t clock, int flags, const struct timespec *req,
 }
 
 int nanosleep(const struct timespec *req, struct timespec *rem) {
-    return (int)__syscall_ret(__syscall2(SYS_nanosleep, (long)req, (long)rem));
+    return (int)__syscall_ret(__scp2(SYS_nanosleep, (long)req, (long)rem));
 }
 
 time_t time(time_t *t) {

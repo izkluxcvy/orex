@@ -80,7 +80,7 @@ int __cxa_atexit(void (*fn)(void *), void *arg, void *dso) {
         (struct fn){.f.with_arg = fn, .arg = arg, .dso = dso, .has_arg = 1});
 }
 
-void cxa_finalize(void *dso) {
+void __cxa_finalize(void *dso) {
     while (1) {
         __lock(&lock);
         struct fn *found = nullptr;
