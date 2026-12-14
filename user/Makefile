@@ -31,6 +31,8 @@ ROOTFS_BLOCK = 1024
 LIB_OBJS := lib/crt0.o lib/ulib.o
 PROGS := init cat id ls fs share
 LIBC_PROGS := hello thr uni tac pf num std when tick lim walk sel pat lk users pw wio conv msg fp mt sf sysi odd
+LIBC_PROGS += sh
+SH_LINKS := test [ printf echo true false pwd cd read umask wait getopts type command fc hash jobs fg bg alias unalias ulimit
 
 LIBC := libc/libc.a
 CRT1 := libc/crt/crt1.o
@@ -44,6 +46,7 @@ BINS := $(ULIB_BINS) $(LIBC_BINS)
 STATIC := $(shell find root -type f)
 OBJS := $(LIB_OBJS) $(PROGS:%=bin/%.o) $(LIBC_PROGS:%=bin/%.o)
 OBJS += $(CRT1) $(LIBC_OBJS)
+OBJS += bin/shedit.o
 
 .PHONY: all
 
@@ -54,7 +57,11 @@ all: $(TARGET) $(ROOTFS)
 
 $(ULIB_BINS): $(ROOT)/bin/%: bin/%.o $(LIB_OBJS) user.ld
 	mkdir -p $(dir $@)
-	$(LD) $(LDFLAGS) -o $@ $< $(LIB_OBJS)
+	$(LD) $(LDFLAGS) -o $@ $< $($*_EXTRA) $(LIB_OBJS)
+
+sh_EXTRA := bin/shedit.o
+$(ROOT)/bin/sh: $(sh_EXTRA)
+bin/shedit.o: CFLAGS := $(APP_CFLAGS)
 
 $(LIBC_OBJS) $(CRT1): CFLAGS := $(LIBC_CFLAGS)
 $(LIBC_PROGS:%=bin/%.o): CFLAGS := $(APP_CFLAGS)
@@ -70,6 +77,7 @@ $(LIBC_BINS): $(ROOT)/bin/%: bin/%.o $(CRT1) $(LIBC) user.ld
 $(TARGET): owners tools/mkcpio.py $(BINS) $(STATIC)
 	mkdir -p $(ROOT)
 	cp -r root/. $(ROOT)
+	for l in $(SH_LINKS); do ln -f $(ROOT)/bin/sh "$(ROOT)/bin/$$l"; done
 	mkdir -p $(ROOT)/dev $(ROOT)/mnt $(ROOT)/run $(ROOT)/tmp
 	find $(ROOT) -type d -exec chmod 0755 {} +
 	find $(ROOT) -type f -exec chmod 0644 {} +
