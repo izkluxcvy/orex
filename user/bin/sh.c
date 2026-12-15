@@ -908,3 +908,473 @@ static void read_heredocs(struct parser *p) {
         free(delim.s);
     }
 }
+
+/*
+ * parsing
+ */
+
+enum ntype {
+    N_SIMPLE,   // words, assigns, redirs
+    N_PIPE,     // cmds, bang
+    N_AND,      // a, b
+    N_OR,       // a, b
+    N_SEQ,      // a, b
+    N_BG,       // a
+    N_SUBSHELL, // a
+    N_GROUP,    // a
+    N_IF,       // a, b, c
+    N_WHILE,    // a, b
+    N_UNTIL,    // a, b
+    N_FOR,      // name, words, a
+    N_CASE,     // name, items
+    N_FUNC,     // name, a
+};
+
+struct case_item {
+    char **pats;
+    int npats;
+    struct node *body;
+    struct case_item *next;
+};
+
+struct node {
+    enum ntype type;
+    struct node *a, *b, *c;
+    char **words;
+    int nwords;
+    bool has_in;
+    char **assigns;
+    int nassigns;
+    struct node **cmds;
+    int ncmds, bang;
+    char *name;
+    struct case_item *items;
+    struct redir *redirs;
+    char *text;
+    int line;
+};
+
+static struct node *nnew(enum ntype t) {
+    struct node *n = anew(sizeof(*n));
+    n->type = t;
+    return n;
+}
+
+static bool is_word(struct token *t, const char *w) {
+    return t->t == T_WORD && !strcmp(t->text, w);
+}
+
+static bool reserved(const char *w) {
+    static const char *const list[] = {
+        "if",   "then",  "else",  "elif", "fi", "do", "done", "case",
+        "esac", "while", "until", "for",  "{",  "}",  "!",    "in"};
+    for (size_t i = 0; i < sizeof(list) / sizeof(list[0]); i++) {
+        if (!strcmp(w, list[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void linebreak(struct parser *p) {
+    while (peek(p)->t == T_NEWLINE) {
+        take(p);
+    }
+}
+
+static void expect_word(struct parser *p, const char *w) {
+    linebreak(p);
+    if (!is_word(peek(p), w)) {
+        char msg[64];
+        snprintf(msg, sizeof(msg), "expected \"%s\"", w);
+        syntax(p, msg);
+    }
+    take(p);
+}
+
+static struct node *parse_list(struct parser *p, int top);
+static struct node *parse_command(struct parser *p);
+
+static bool ends_list(struct token *t) {
+    static const char *const stops[] = {"then", "else", "elif", "fi",
+                                        "do",   "done", "esac", "}"};
+    if (t->t == T_RPAREN || t->t == T_DSEMI || t->t == T_EOF) {
+        return true;
+    }
+    for (size_t i = 0; t->t == T_WORD && i < sizeof(stops) / sizeof(stops[0]);
+         i++) {
+        if (!strcmp(t->text, stops[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static struct node *compound_list(struct parser *p) {
+    p->depth++;
+    linebreak(p);
+    struct node *n = parse_list(p, 0);
+    if (!n) {
+        syntax(p, "empty command list");
+    }
+    p->depth--;
+    return n;
+}
+
+static bool parse_redir(struct parser *p, struct redir **list) {
+    if (peek(p)->t != T_REDIR) {
+        return false;
+    }
+    struct token t = take(p);
+    struct token w = take(p);
+    if (w.t != T_WORD) {
+        syntax(p, "expected word after redirection");
+    }
+    struct redir *r = anew(sizeof(*r));
+    r->op = t.op;
+    r->fd =
+        t.io >= 0 ? t.io
+        : (t.op == R_IN || t.op == R_DUPIN || t.op == R_RDWR || t.op == R_HERE)
+            ? 0
+            : 1;
+    r->word = w.text;
+    r->strip = t.strip;
+    if (t.op == R_HERE) {
+        if (p->npending == 16) {
+            syntax(p, "too many heredocuments");
+        }
+        p->pending[p->npending++] = r;
+    }
+    struct redir **tail = list;
+    while (*tail) {
+        tail = &(*tail)->next;
+    }
+    *tail = r;
+    return true;
+}
+
+static void redirect_list(struct parser *p, struct node *n) {
+    while (parse_redir(p, &n->redirs)) {
+    }
+}
+
+static struct node *parse_if(struct parser *p) {
+    struct node *n = nnew(N_IF);
+    n->a = compound_list(p);
+    expect_word(p, "then");
+    n->b = compound_list(p);
+    linebreak(p);
+    if (is_word(peek(p), "elif")) {
+        take(p);
+        n->c = parse_if(p);
+        return n;
+    }
+    if (is_word(peek(p), "else")) {
+        take(p);
+        n->c = compound_list(p);
+    }
+    expect_word(p, "fi");
+    return n;
+}
+
+static struct node *do_group(struct parser *p) {
+    expect_word(p, "do");
+    struct node *n = compound_list(p);
+    expect_word(p, "done");
+    return n;
+}
+
+static struct node *parse_for(struct parser *p) {
+    struct node *n = nnew(N_FOR);
+    struct token v = take(p);
+    if (v.t != T_WORD || !is_name(v.text)) {
+        syntax(p, "expected name after for");
+    }
+    n->name = v.text;
+    linebreak(p);
+    if (is_word(peek(p), "in")) {
+        take(p);
+        n->has_in = true;
+        char **w = nullptr;
+        int nw = 0;
+        while (peek(p)->t == T_WORD) {
+            w = xrealloc(w, (size_t)(nw + 1) * sizeof(*w));
+            w[nw++] = take(p).text;
+        }
+        n->words = anew((size_t)(nw + 1) * sizeof(*w));
+        memcpy(n->words, w, (size_t)nw * sizeof(*w));
+        n->nwords = nw;
+        free(w);
+        if (peek(p)->t != T_SEMI && peek(p)->t != T_NEWLINE) {
+            syntax(p, "expected ; or newline after for list");
+        }
+        take(p);
+    } else if (peek(p)->t == T_SEMI) {
+        take(p);
+    }
+    n->a = do_group(p);
+    return n;
+}
+
+static struct node *parse_case(struct parser *p) {
+    struct node *n = nnew(N_CASE);
+    struct token w = take(p);
+    if (w.t != T_WORD) {
+        syntax(p, "expected word after case");
+    }
+    n->name = w.text;
+    expect_word(p, "in");
+    struct case_item **tail = &n->items;
+    p->depth++;
+    for (;;) {
+        linebreak(p);
+        if (is_word(peek(p), "esac")) {
+            take(p);
+            break;
+        }
+        struct case_item *item = anew(sizeof(*item));
+        if (peek(p)->t == T_LPAREN) {
+            take(p);
+        }
+        char **pats = nullptr;
+        int npats = 0;
+        for (;;) {
+            struct token t = take(p);
+            if (t.t != T_WORD) {
+                syntax(p, "expected word in case pattern");
+            }
+            pats = xrealloc(pats, (size_t)(npats + 1) * sizeof(*pats));
+            pats[npats++] = t.text;
+            if (peek(p)->t == T_PIPE) {
+                take(p);
+                continue;
+            }
+            if (take(p).t != T_RPAREN) {
+                syntax(p, "expected ) after case pattern");
+            }
+            break;
+        }
+        item->pats = anew((size_t)npats * sizeof(*pats));
+        memcpy(item->pats, pats, (size_t)npats * sizeof(*pats));
+        item->npats = npats;
+        free(pats);
+        linebreak(p);
+        if (peek(p)->t != T_DSEMI && !is_word(peek(p), "esac")) {
+            item->body = parse_list(p, 0);
+        }
+        *tail = item;
+        tail = &item->next;
+        linebreak(p);
+        if (peek(p)->t == T_DSEMI) {
+            take(p);
+            continue;
+        }
+        expect_word(p, "esac");
+        break;
+    }
+    p->depth--;
+    return n;
+}
+
+static struct node *parse_simple(struct parser *p) {
+    struct node *n = nnew(N_SIMPLE);
+    char **w = nullptr;
+    char **as = nullptr;
+    int nw = 0, na = 0;
+    for (;;) {
+        if (parse_redir(p, &n->redirs)) {
+            continue;
+        }
+        if (p->alias_next && nw) {
+            p->alias_next = 0;
+            while (try_alias(p)) {
+            }
+        }
+        struct token *t = peek(p);
+        if (t->t != T_WORD) {
+            break;
+        }
+        char *eq = strchr(t->text, '=');
+        if (!nw && eq && eq != t->text &&
+            is_name_n(t->text, (size_t)(eq - t->text))) {
+            as = xrealloc(as, (size_t)(na + 1) * sizeof(*as));
+            as[na++] = take(p).text;
+            continue;
+        }
+        w = xrealloc(w, (size_t)(nw + 1) * sizeof(*w));
+        w[nw++] = take(p).text;
+    }
+    n->words = anew((size_t)(nw + 1) * sizeof(*w));
+    memcpy(n->words, w, (size_t)nw * sizeof(*w));
+    n->nwords = nw;
+    n->assigns = anew((size_t)(na + 1) * sizeof(*as));
+    memcpy(n->assigns, as, (size_t)na * sizeof(*as));
+    n->nassigns = na;
+    free(w);
+    free(as);
+    if (!nw && !na && !n->redirs) {
+        return nullptr;
+    }
+    return n;
+}
+
+static struct node *parse_command(struct parser *p) {
+    p->alias_next = 0;
+    while (try_alias(p)) {
+    }
+    struct token *t = peek(p);
+    struct node *n = nullptr;
+    if (t->t == T_LPAREN) {
+        take(p);
+        n = nnew(N_SUBSHELL);
+        n->a = compound_list(p);
+        if (take(p).t != T_RPAREN) {
+            syntax(p, "expected )");
+        }
+    } else if (is_word(t, "{")) {
+        take(p);
+        n = nnew(N_GROUP);
+        n->a = compound_list(p);
+        expect_word(p, "}");
+    } else if (is_word(t, "if")) {
+        take(p);
+        n = parse_if(p);
+    } else if (is_word(t, "while") || is_word(t, "until")) {
+        bool until = is_word(t, "until");
+        take(p);
+        n = nnew(until ? N_UNTIL : N_WHILE);
+        n->a = compound_list(p);
+        n->b = do_group(p);
+    } else if (is_word(t, "for")) {
+        take(p);
+        n = parse_for(p);
+    } else if (is_word(t, "case")) {
+        take(p);
+        n = parse_case(p);
+    } else if (t->t == T_WORD && reserved(t->text) && strcmp(t->text, "!")) {
+        char msg[64];
+        snprintf(msg, sizeof(msg), "unexpected \"%s\"", t->text);
+        syntax(p, msg);
+    } else if (t->t == T_WORD && is_name(t->text) && !reserved(t->text)) {
+        struct token name = take(p);
+        if (peek(p)->t == T_LPAREN) {
+            take(p);
+            if (take(p).t != T_RPAREN) {
+                syntax(p, "expected ) after function name");
+            }
+            linebreak(p);
+            n = nnew(N_FUNC);
+            n->name = name.text;
+            n->a = parse_command(p);
+            if (!n->a || n->a->type == N_SIMPLE || n->a->type == N_FUNC) {
+                syntax(p, "expected compound command after function name");
+            }
+            return n;
+        }
+        untake(p, name);
+        return parse_simple(p);
+    } else {
+        return parse_simple(p);
+    }
+    redirect_list(p, n);
+    return n;
+}
+
+static struct node *parse_pipeline(struct parser *p) {
+    bool bang = false;
+    if (is_word(peek(p), "!")) {
+        take(p);
+        bang = true;
+    }
+    struct node **cmds = nullptr;
+    int ncmds = 0;
+    for (;;) {
+        struct node *c = parse_command(p);
+        if (!c) {
+            if (ncmds || bang) {
+                syntax(p, "expected command");
+            }
+            return nullptr;
+        }
+        cmds = xrealloc(cmds, (size_t)(ncmds + 1) * sizeof(*cmds));
+        cmds[ncmds++] = c;
+        if (peek(p)->t != T_PIPE) {
+            break;
+        }
+        if (ncmds == 16) {
+            free(cmds);
+            syntax(p, "pipeline too long");
+        }
+        take(p);
+        linebreak(p);
+    }
+    if (ncmds == 1 && !bang) {
+        struct node *c = cmds[0];
+        free(cmds);
+        return c;
+    }
+    struct node *n = nnew(N_PIPE);
+    n->cmds = anew((size_t)ncmds * sizeof(*cmds));
+    memcpy(n->cmds, cmds, (size_t)ncmds * sizeof(*cmds));
+    n->ncmds = ncmds;
+    n->bang = bang;
+    free(cmds);
+    return n;
+}
+
+static struct node *parse_and_or(struct parser *p) {
+    struct node *n = parse_pipeline(p);
+    while (n && (peek(p)->t == T_AND || peek(p)->t == T_OR)) {
+        struct node *op = nnew(take(p).t == T_AND ? N_AND : N_OR);
+        linebreak(p);
+        op->a = n;
+        op->b = parse_pipeline(p);
+        if (!op->b) {
+            syntax(p, "expected command after && or ||");
+        }
+        n = op;
+    }
+    return n;
+}
+
+static struct node *parse_list(struct parser *p, int top) {
+    struct node *list = nullptr;
+    for (;;) {
+        struct node *n = parse_and_or(p);
+        if (!n) {
+            break;
+        }
+        struct token *t = peek(p);
+        if (t->t == T_AMP) {
+            take(p);
+            struct node *bg = nnew(N_BG);
+            bg->a = n;
+            n = bg;
+        } else if (t->t == T_SEMI) {
+            take(p);
+        }
+        if (list) {
+            struct node *seq = nnew(N_SEQ);
+            seq->a = list;
+            seq->b = n;
+            list = seq;
+        } else {
+            list = n;
+        }
+        t = peek(p);
+        if (t->t == T_NEWLINE) {
+            if (top) {
+                break;
+            }
+            linebreak(p);
+        }
+        if (ends_list(peek(p)) || peek(p)->t == T_NEWLINE) {
+            break;
+        }
+        if (peek(p)->t != T_WORD && peek(p)->t != T_REDIR &&
+            peek(p)->t != T_LPAREN) {
+            break;
+        }
+    }
+    return list;
+}
