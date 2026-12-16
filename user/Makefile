@@ -72,7 +72,7 @@ $(LIBC): $(LIBC_OBJS)
 
 $(LIBC_BINS): $(ROOT)/bin/%: bin/%.o $(CRT1) $(LIBC) user.ld
 	mkdir -p $(dir $@)
-	$(LD) $(LDFLAGS) -o $@ $(CRT1) $< $(LIBC)
+	$(LD) $(LDFLAGS) -o $@ $(CRT1) $< $($*_EXTRA) $(LIBC)
 
 $(TARGET): owners tools/mkcpio.py $(BINS) $(STATIC)
 	mkdir -p $(ROOT)
