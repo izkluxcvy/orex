@@ -2276,7 +2276,7 @@ static long ar_binary(struct ar *a, int level) {
     }
     long l = ar_binary(a, level + 1);
     for (;;) {
-        const char *op = NULL;
+        const char *op = nullptr;
         for (int k = 0; k < 5 && levels[level][k]; k++) {
             if (ar_op(a, levels[level][k])) {
                 op = levels[level][k];
@@ -2363,4 +2363,1021 @@ static long arith(const char *expr) {
         fail("arithmetic: syntax error near \"%s\"", a.p);
     }
     return v;
+}
+
+/*
+ * traps
+ */
+
+static char *traps[NSIG];
+static volatile int trap_pending[NSIG];
+static int exit_trap_done;
+static pid_t exit_trap_pid;
+
+static void on_trap(int sig) { trap_pending[sig] = 1; }
+static void on_sigint(int sig) {
+    (void)sig;
+    got_sigint = 1;
+}
+
+static void run_traps(void) {
+    for (int sig = 1; sig < NSIG; sig++) {
+        if (trap_pending[sig] && traps[sig]) {
+            trap_pending[sig] = 0;
+            int save = last_status;
+            run_string(traps[sig], "trap");
+            last_status = save;
+        }
+    }
+}
+
+static void child_signals(void) {
+    int dfl[] = {SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU, SIGCHLD};
+    for (size_t i = 0; i < sizeof(dfl) / sizeof(*dfl); i++) {
+        if (!traps[dfl[i]] || traps[dfl[i]][0]) {
+            signal(dfl[i], SIG_DFL);
+        }
+    }
+    for (int sig = 1; sig < NSIG; sig++) {
+        if (traps[sig] && traps[sig][0]) {
+            signal(sig, SIG_DFL);
+            free(traps[sig]);
+            traps[sig] = nullptr;
+        }
+    }
+}
+
+static void sh_exit(int status) {
+    if (!exit_trap_done && traps[0] && exit_trap_pid == getpid()) {
+        exit_trap_done = 1;
+        last_status = status;
+        run_string(traps[0], "trap");
+    }
+    fflush(nullptr);
+    exit(status & 0xff);
+}
+
+/*
+ * jobs
+ */
+
+#define JOBS 32
+
+struct job {
+    int used, stopped, done, notified;
+    pid_t pgid;
+    pid_t pids[16];
+    int npids, running;
+    int status;
+    int failed, failed_at;
+    char text[80];
+};
+
+static struct job jobs[JOBS];
+static pid_t shell_pgid;
+static struct termios shell_modes;
+
+static struct job *job_of(pid_t pid) {
+    for (int i = 0; i < JOBS; i++) {
+        for (int k = 0; jobs[i].used && k < jobs[i].npids; k++) {
+            if (jobs[i].pids[k] == pid) {
+                return &jobs[i];
+            }
+        }
+    }
+    return nullptr;
+}
+
+static struct job *job_new(const char *text) {
+    for (int i = 0; i < JOBS; i++) {
+        if (!jobs[i].used) {
+            jobs[i] = (struct job){.used = 1};
+            snprintf(jobs[i].text, sizeof(jobs[i].text), "%s",
+                     text ? text : "");
+            return &jobs[i];
+        }
+    }
+    fail("too many jobs");
+}
+
+static int status_of(int st) {
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+}
+
+static void note(pid_t pid, int st) {
+    struct job *j = job_of(pid);
+    if (!j) {
+        return;
+    }
+    if (WIFSTOPPED(st)) {
+        j->stopped = 1;
+        return;
+    }
+    if (WIFCONTINUED(st)) {
+        j->stopped = 0;
+        return;
+    }
+    if (pid == j->pids[j->npids - 1]) {
+        j->status = st;
+    }
+    for (int k = 0; k < j->npids; k++) {
+        if (j->pids[k] == pid && status_of(st) && k + 1 > j->failed_at) {
+            j->failed = st, j->failed_at = k + 1;
+        }
+    }
+    if (--j->running == 0) {
+        j->done = 1;
+    }
+}
+
+static int wait_job(struct job *j, int fg) {
+    if (fg && job_control) {
+        tcsetpgrp(STDIN_FILENO, j->pgid);
+    }
+    while (!j->done && !j->stopped) {
+        int st;
+        pid_t pid = waitpid(-1, &st, job_control ? WUNTRACED : 0);
+        if (pid < 0) {
+            if (errno == EINTR) {
+                run_traps();
+                continue;
+            }
+            j->done = 1;
+            break;
+        }
+        note(pid, st);
+    }
+    if (fg && job_control) {
+        tcsetpgrp(STDIN_FILENO, shell_pgid);
+        tcsetattr(STDIN_FILENO, TCSADRAIN, &shell_modes);
+    }
+    if (j->stopped) {
+        fprintf(stderr, "\n[%d]+  Stopped  %s\n", (int)(j - jobs) + 1, j->text);
+        return 128 + SIGTSTP;
+    }
+    int st = opt_pipefail && j->failed_at ? j->failed : j->status;
+    if (interactive && WIFSIGNALED(st) && WTERMSIG(st) != SIGINT &&
+        WTERMSIG(st) != SIGPIPE) {
+        fprintf(stderr, "%s\n", strsignal(WTERMSIG(st)));
+    }
+    j->used = 0;
+    return status_of(st);
+}
+
+static void reap(int announce) {
+    int st;
+    pid_t pid;
+    while ((pid = waitpid(-1, &st, WNOHANG | WUNTRACED | WCONTINUED)) > 0) {
+        note(pid, st);
+    }
+    for (int i = 0; i < JOBS; i++) {
+        struct job *j = &jobs[i];
+        if (j->used && j->done) {
+            if (announce) {
+                fprintf(stderr, "[%d]+  Done  %s\n", i + 1, j->text);
+            }
+            j->used = 0;
+        }
+    }
+}
+
+static pid_t fork_child(struct job *j, int fg) {
+    fflush(nullptr);
+    pid_t pid = fork();
+    if (pid < 0) {
+        fail("fork: %s", strerror(errno));
+    }
+    if (pid == 0) {
+        if (job_control) {
+            setpgid(0, j->pgid);
+            if (fg) {
+                tcsetpgrp(STDIN_FILENO, j->pgid ? j->pgid : getpid());
+            }
+        }
+        in_child = 1;
+        job_control = 0;
+        interactive = 0;
+        on_error = nullptr;
+        child_signals();
+        return 0;
+    }
+    if (!j->pgid) {
+        j->pgid = pid;
+    }
+    if (job_control) {
+        setpgid(pid, j->pgid);
+    }
+    j->pids[j->npids++] = pid;
+    j->running++;
+    return pid;
+}
+
+/*
+ * redirection
+ */
+
+struct saved {
+    int fd, copy;
+};
+
+struct saves {
+    struct saved v[16];
+    int n;
+};
+
+static int here_fd(struct redir *r) {
+    char *body = r->here_raw ? xstrdup(r->here ? r->here : "")
+                             : expand_str(r->here ? r->here : "", X_HERE);
+    static int n;
+    for (const char *dir = "/dev/shm", *tries[] = {"/dev/shm", "/tmp", nullptr},
+                    **t = tries;
+         *t; dir = *++t) {
+        char path[64];
+        snprintf(path, sizeof(path), "%s/.sh-here-%d-%d", dir, (int)getpid(),
+                 n++);
+        int fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            continue;
+        }
+        unlink(path);
+        size_t len = strlen(body);
+        if (write(fd, body, len) != (ssize_t)len) {
+            close(fd);
+            continue;
+        }
+        free(body);
+        lseek(fd, 0, SEEK_SET);
+        return fd;
+    }
+    free(body);
+    fail("cannot make a here-document");
+}
+
+static void save_fd(struct saves *sv, int fd) {
+    if (!sv) {
+        return;
+    }
+    for (int i = 0; i < sv->n; i++) {
+        if (sv->v[i].fd == fd) {
+            return;
+        }
+    }
+    if (sv->n < 16) {
+        sv->v[sv->n].fd = fd;
+        sv->v[sv->n].copy = fcntl(fd, F_DUPFD_CLOEXEC, 10);
+        sv->n++;
+    }
+}
+
+static void restore(struct saves *sv) {
+    fflush(nullptr);
+    while (sv->n) {
+        struct saved *s = &sv->v[--sv->n];
+        if (s->copy >= 0) {
+            dup2(s->copy, s->fd);
+            close(s->copy);
+        } else {
+            close(s->fd);
+        }
+    }
+}
+
+static void redirect_(struct redir *r, struct saves *sv);
+
+static void redirect(struct redir *r, struct saves *sv, int special) {
+    int code = fail_code, fatal = fail_fatal;
+    jmp_buf jb, *outer = on_error;
+    fail_code = 1;
+    fail_fatal = special;
+    on_error = &jb;
+    if (setjmp(jb)) {
+        on_error = outer;
+        fail_code = code;
+        fail_fatal = fatal;
+        if (outer) {
+            longjmp(*outer, 1);
+        }
+        sh_exit(last_status);
+    }
+    redirect_(r, sv);
+    on_error = outer;
+    fail_code = code;
+    fail_fatal = fatal;
+}
+
+static void redirect_(struct redir *r, struct saves *sv) {
+    for (; r; r = r->next) {
+        int fd;
+        if (r->op == R_HERE) {
+            fd = here_fd(r);
+        } else {
+            char *w = expand_str(r->word, 0);
+            if (r->op == R_DUPIN || r->op == R_DUPOUT) {
+                if (!strcmp(w, "-")) {
+                    free(w);
+                    save_fd(sv, r->fd);
+                    close(r->fd);
+                    continue;
+                }
+                char *end;
+                long n = strtol(w, &end, 10);
+                if (*end || !*w || n < 0 || fcntl((int)n, F_GETFD) < 0) {
+                    fail("%s: bad file descriptor", w);
+                }
+                free(w);
+                save_fd(sv, r->fd);
+                if (n != r->fd) {
+                    dup2((int)n, r->fd);
+                }
+                continue;
+            }
+            int flags = r->op == R_IN       ? O_RDONLY
+                        : r->op == R_RDWR   ? O_RDWR | O_CREAT
+                        : r->op == R_APPEND ? O_WRONLY | O_CREAT | O_APPEND
+                                            : O_WRONLY | O_CREAT | O_TRUNC;
+            if (r->op == R_OUT && opt_C) {
+                struct stat st;
+                if (stat(w, &st) == 0) {
+                    if (S_ISREG(st.st_mode)) {
+                        fail("%s: cannot overwrite existing file", w);
+                    }
+                } else {
+                    flags |= O_EXCL;
+                }
+            }
+            fd = open(w, flags, 0666);
+            if (fd < 0) {
+                int e = errno;
+                char msg[PATH_MAX + 64];
+                snprintf(msg, sizeof(msg), "%s: %s", w, strerror(e));
+                free(w);
+                fail("%s", msg);
+            }
+            free(w);
+        }
+        save_fd(sv, r->fd);
+        if (fd != r->fd) {
+            dup2(fd, r->fd);
+            close(fd);
+        } else {
+            fcntl(fd, F_SETFD, 0);
+        }
+    }
+}
+
+/*
+ * execution
+ */
+
+static int run(struct node *n, int nofork);
+
+enum { B_NONE, B_SPECIAL, B_REGULAR };
+
+typedef int (*builtin_fn)(int argc, char **argv);
+static int b_exec(int argc, char **argv);
+static int builtin_kind(const char *name, builtin_fn *fn);
+static const char *find_path(const char *name, char *buf);
+
+static void trace(char **argv, int argc, char **assigns, int na) {
+    const char *ps4 = var_get("PS4");
+    fputs(ps4 ? ps4 : "+ ", stderr);
+    for (int i = 0; i < na; i++) {
+        fprintf(stderr, "%s%s", i ? " " : "", assigns[i]);
+    }
+    for (int i = 0; i < argc; i++) {
+        fprintf(stderr, "%s%s", i || na ? " " : "", argv[i]);
+    }
+    fputc('\n', stderr);
+}
+
+[[noreturn]] static void exec_command(char **argv, char **env) {
+    char buf[PATH_MAX];
+    const char *path = strchr(argv[0], '/') ? argv[0] : find_path(argv[0], buf);
+    if (!path) {
+        fprintf(stderr, "sh: %s: not found\n", argv[0]);
+        _exit(127);
+    }
+    execve(path, argv, env);
+    int e = errno;
+    if (e == ENOEXEC) {
+        int argc = 0;
+        while (argv[argc]) {
+            argc++;
+        }
+        char **v = xmalloc((size_t)(argc + 2) * sizeof(*v));
+        v[0] = "sh";
+        v[1] = (char *)path;
+        for (int i = 1; i <= argc; i++) {
+            v[i + 1] = argv[i];
+        }
+        execve("/bin/sh", v, env);
+    }
+    fprintf(stderr, "sh: %s: %s\n", argv[0], strerror(e));
+    _exit(e == ENOENT ? 127 : 126);
+}
+
+static void describe_into(struct node *n, char *buf, size_t size) {
+    static const char *const kw[] = {
+        [N_SUBSHELL] = "( ... )", [N_GROUP] = "{ ... }",   [N_IF] = "if ...",
+        [N_WHILE] = "while ...",  [N_UNTIL] = "until ...", [N_FOR] = "for ...",
+        [N_CASE] = "case ...",    [N_FUNC] = "function"};
+    buf[0] = '\0';
+    if (n->type == N_SIMPLE) {
+        for (int i = 0; i < n->nwords; i++) {
+            size_t len = strlen(buf);
+            snprintf(buf + len, size - len, "%s%s", i ? " " : "", n->words[i]);
+        }
+    } else if (n->type == N_PIPE) {
+        for (int i = 0; i < n->ncmds; i++) {
+            char part[80];
+            size_t len = strlen(buf);
+            describe_into(n->cmds[i], part, sizeof(part));
+            snprintf(buf + len, size - len, "%s%s", i ? " | " : "", part);
+        }
+    } else if (n->type < (int)(sizeof(kw) / sizeof(*kw)) && kw[n->type]) {
+        snprintf(buf, size, "%s", kw[n->type]);
+    }
+}
+
+static const char *describe(struct node *n) {
+    static char buf[80];
+    describe_into(n, buf, sizeof(buf));
+    return buf;
+}
+
+static int run_function(struct func *f, int argc, char **argv) {
+    char **sp = params;
+    int sn = nparams;
+    params = argv + 1;
+    nparams = argc - 1;
+    func_depth++;
+    int st = run(f->body, 0);
+    func_depth--;
+    if (returning) {
+        returning = 0;
+        st = last_status;
+    }
+    params = sp;
+    nparams = sn;
+    return st;
+}
+
+struct restore_var {
+    char *name, *value;
+    int had, flags;
+};
+
+static int run_simple(struct node *n, int nofork) {
+    int ran = substs;
+    struct fields f = {0};
+    for (int i = 0; i < n->nwords; i++) {
+        expand_fields(n->words[i], &f);
+    }
+    char **as = xmalloc((size_t)(n->nassigns + 1) * sizeof(*as));
+    for (int i = 0; i < n->nassigns; i++) {
+        as[i] = expand_str(n->assigns[i], X_ASSIGN);
+    }
+    if (opt_x && (f.n || n->nassigns)) {
+        trace(f.v, f.n, as, n->nassigns);
+    }
+    int st = 0;
+
+    if (!f.n) {
+        struct saves sv = {0};
+        jmp_buf jb, *outer = on_error;
+        on_error = &jb;
+        if (setjmp(jb) == 0) {
+            redirect(n->redirs, &sv, 0);
+        } else {
+            on_error = outer;
+            restore(&sv);
+            for (int i = 0; i < n->nassigns; i++) {
+                free(as[i]);
+            }
+            free(as);
+            return last_status ? last_status : 1;
+        }
+        on_error = outer;
+        restore(&sv);
+        for (int i = 0; i < n->nassigns; i++) {
+            char *eq = strchr(as[i], '=');
+            *eq = '\0';
+            st |= var_set(as[i], eq + 1, 0);
+            free(as[i]);
+        }
+        free(as);
+        if (st) {
+            fail_quietly(2);
+        }
+        return substs != ran ? last_status : 0;
+    }
+    builtin_fn fn = nullptr;
+    int kind = builtin_kind(f.v[0], &fn);
+    struct func *fun = kind == B_SPECIAL ? nullptr : func_find(f.v[0]);
+    if (kind == B_SPECIAL || fun || kind == B_REGULAR) {
+        struct restore_var *rv =
+            xmalloc((size_t)(n->nassigns + 1) * sizeof(*rv));
+        for (int i = 0; i < n->nassigns; i++) {
+            char *eq = strchr(as[i], '=');
+            *eq = '\0';
+            struct var *v = var_find(as[i], strlen(as[i]));
+            rv[i] = (struct restore_var){
+                xstrdup(as[i]), v && v->value ? xstrdup(v->value) : nullptr,
+                v != nullptr, v ? v->flags : 0};
+            var_set(as[i], eq + 1, kind == B_SPECIAL ? 0 : V_EXPORT);
+        }
+        struct saves sv = {0};
+        jmp_buf jb, *outer = on_error;
+        on_error = &jb;
+        if (setjmp(jb) == 0) {
+            redirect(n->redirs, &sv, kind == B_SPECIAL);
+            st = fun ? run_function(fun, f.n, f.v) : fn(f.n, f.v);
+            fflush(nullptr);
+        } else {
+            st = last_status ? last_status : 1;
+        }
+        on_error = outer;
+        if (fn == b_exec && f.n == 1) {
+            for (int k = 0; k < sv.n; k++) {
+                if (sv.v[k].copy >= 0) {
+                    close(sv.v[k].copy);
+                }
+            }
+        } else {
+            restore(&sv);
+        }
+
+        for (int i = 0; i < n->nassigns; i++) {
+            if (kind != B_SPECIAL) {
+                if (rv[i].had) {
+                    var_set(rv[i].name, rv[i].value, 0);
+                    struct var *v = var_find(rv[i].name, strlen(rv[i].name));
+                    v->flags = rv[i].flags;
+                } else {
+                    var_unset(rv[i].name);
+                }
+            }
+            free(rv[i].name), free(rv[i].value), free(as[i]);
+        }
+        free(rv), free(as);
+        free_fields(&f);
+        return st;
+    }
+    char **env = make_env(as, n->nassigns);
+    if (nofork) {
+        on_error = nullptr;
+        redirect(n->redirs, nullptr, 0);
+        exec_command(f.v, env);
+    }
+    struct job *j = job_new(describe(n));
+    if (fork_child(j, 1) == 0) {
+        redirect(n->redirs, nullptr, 0);
+        exec_command(f.v, env);
+    }
+    for (char **e = env + n->nassigns; *e; e++) {
+        free(*e);
+    }
+    free(env);
+    for (int i = 0; i < n->nassigns; i++) {
+        free(as[i]);
+    }
+    free(as);
+    free_fields(&f);
+    return wait_job(j, 1);
+}
+
+static void move_fd(int from, int to) {
+    if (from != to) {
+        dup2(from, to);
+        close(from);
+    }
+}
+
+static int run_pipe(struct node *n) {
+    struct job *j = job_new(describe(n));
+    int in = -1;
+    for (int i = 0; i < n->ncmds; i++) {
+        int p[2] = {-1, -1};
+        if (i + 1 < n->ncmds && pipe(p) != 0) {
+            fail("pipe: %s", strerror(errno));
+        }
+        if (fork_child(j, 1) == 0) {
+            if (in >= 0) {
+                move_fd(in, STDIN_FILENO);
+            }
+            if (p[1] >= 0) {
+                close(p[0]);
+                move_fd(p[1], STDOUT_FILENO);
+            }
+            _exit(run(n->cmds[i], 1));
+        }
+        if (in >= 0) {
+            close(in);
+        }
+        if (p[1] >= 0) {
+            close(p[1]);
+        }
+        in = p[0];
+    }
+    int st = wait_job(j, 1);
+    return n->bang ? !st : st;
+}
+
+static int with_redirs(struct node *n, int (*body)(struct node *)) {
+    if (!n->redirs) {
+        return body(n);
+    }
+    struct saves sv = {0};
+    jmp_buf jb, *outer = on_error;
+    on_error = &jb;
+    int st;
+    if (setjmp(jb) == 0) {
+        redirect(n->redirs, &sv, 0);
+        st = body(n);
+    } else {
+        st = 1;
+    }
+    on_error = outer;
+    restore(&sv);
+    return st;
+}
+
+static int cond(struct node *n) {
+    in_condition++;
+    int st = run(n, 0);
+    in_condition--;
+    return st;
+}
+
+static int loop_exit(void) {
+    if (returning) {
+        return 1;
+    }
+    if (breaking) {
+        breaking--;
+        return 1;
+    }
+    if (continuing) {
+        if (--continuing) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int body_group(struct node *n) { return run(n->a, 0); }
+
+static int body_if(struct node *n) {
+    if (cond(n->a) == 0) {
+        return run(n->b, 0);
+    }
+    return n->c ? run(n->c, 0) : 0;
+}
+
+static int body_loop(struct node *n) {
+    int st = 0;
+    loop_depth++;
+    for (;;) {
+        int c = cond(n->a);
+        if (breaking || returning || continuing) {
+            if (loop_exit()) {
+                break;
+            }
+            continue;
+        }
+        if ((c == 0) != (n->type == N_WHILE)) {
+            break;
+        }
+        st = run(n->b, 0);
+        if (loop_exit()) {
+            break;
+        }
+    }
+    loop_depth--;
+    return st;
+}
+
+static int body_for(struct node *n) {
+    struct fields f = {0};
+    if (n->has_in) {
+        for (int i = 0; i < n->nwords; i++) {
+            expand_fields(n->words[i], &f);
+        }
+    } else {
+        for (int i = 0; i < nparams; i++) {
+            add_field(&f, xstrdup(params[i]));
+        }
+    }
+    int st = 0;
+    loop_depth++;
+    for (int i = 0; i < f.n; i++) {
+        if (var_set(n->name, f.v[i], 0)) {
+            st = 1;
+            break;
+        }
+        st = run(n->a, 0);
+        if (loop_exit()) {
+            break;
+        }
+    }
+    loop_depth--;
+    free_fields(&f);
+    return st;
+}
+
+static int body_case(struct node *n) {
+    char *w = expand_str(n->name, 0);
+    int st = 0;
+    for (struct case_item *it = n->items; it; it = it->next) {
+        for (int k = 0; k < it->npats; k++) {
+            char *pat = expand_pattern(it->pats[k]);
+            int hit = fnmatch(pat, w, 0) == 0;
+            free(pat);
+            if (hit) {
+                st = it->body ? run(it->body, 0) : 0;
+                free(w);
+                return st;
+            }
+        }
+    }
+    free(w);
+    return st;
+}
+
+static int run_subshell(struct node *n, int nofork) {
+    if (nofork) {
+        on_error = nullptr;
+        redirect(n->redirs, nullptr, 0);
+        sh_exit(run(n->a, 0));
+    }
+    struct job *j = job_new(describe(n));
+    if (fork_child(j, 1) == 0) {
+        redirect(n->redirs, nullptr, 0);
+        sh_exit(run(n->a, 0));
+    }
+    return wait_job(j, 1);
+}
+
+static int run_bg(struct node *n) {
+    struct job *j = job_new(describe(n->a));
+    int jc = job_control;
+    pid_t pid = fork_child(j, 0);
+    if (pid == 0) {
+        if (!jc) {
+            signal(SIGINT, SIG_IGN);
+            signal(SIGQUIT, SIG_IGN);
+            int null = open("/dev/null", O_RDONLY);
+            if (null >= 0) {
+                dup2(null, STDIN_FILENO);
+                close(null);
+            }
+        }
+        sh_exit(run(n->a, 1));
+    }
+    last_bg = pid;
+    if (interactive) {
+        fprintf(stderr, "[%d] %d\n", (int)(j - jobs) + 1, (int)pid);
+    }
+    return 0;
+}
+
+static int run(struct node *n, int nofork) {
+    if (!n) {
+        return 0;
+    }
+    int st = 0;
+    switch (n->type) {
+    case N_SEQ:
+        run(n->a, 0);
+        if (breaking || continuing || returning || exiting) {
+            return last_status;
+        }
+        st = run(n->b, nofork);
+        break;
+    case N_AND:
+    case N_OR: {
+        int a = cond(n->a);
+        last_status = a;
+        if (breaking || continuing || returning) {
+            return a;
+        }
+        st = (a == 0) == (n->type == N_AND) ? run(n->b, nofork) : a;
+        last_status = st;
+        return st;
+    }
+    case N_BG:
+        st = run_bg(n);
+        break;
+    case N_SIMPLE:
+        st = run_simple(n, nofork);
+        break;
+    case N_PIPE:
+        st = run_pipe(n);
+        if (n->bang) {
+            last_status = st;
+            return st;
+        }
+        break;
+    case N_SUBSHELL:
+        st = run_subshell(n, nofork);
+        break;
+    case N_GROUP:
+        st = with_redirs(n, body_group);
+        break;
+    case N_IF:
+        st = with_redirs(n, body_if);
+        break;
+    case N_WHILE:
+    case N_UNTIL:
+        st = with_redirs(n, body_loop);
+        break;
+    case N_FOR:
+        st = with_redirs(n, body_for);
+        break;
+    case N_CASE:
+        st = with_redirs(n, body_case);
+        break;
+    case N_FUNC: {
+        struct func *f = func_find(n->name);
+        if (!f) {
+            f = xmalloc(sizeof(*f));
+            f->name = xstrdup(n->name);
+            f->next = funcs;
+            funcs = f;
+        }
+        f->body = n->a;
+        f->arena = arena;
+        arena->keep = 1;
+        st = 0;
+        break;
+    }
+    }
+    last_status = st;
+    run_traps();
+    if (opt_e && st && !in_condition && !breaking && !continuing &&
+        !returning && n->type != N_SEQ) {
+        sh_exit(st);
+    }
+    return st;
+}
+
+/*
+ * reading and executing
+ */
+
+static char *prompt_text(int which) {
+    const char *ps = var_get(which == PS1 ? "PS1" : "PS2");
+    char *p = nullptr;
+    if (!ps) {
+        return nullptr;
+    }
+    jmp_buf jb, *outer = on_error;
+    on_error = &jb;
+    if (setjmp(jb) == 0) {
+        p = expand_str(ps, X_HERE);
+    }
+    on_error = outer;
+    return p;
+}
+
+static void print_prompt(int which) {
+    char *p = prompt_text(which);
+    if (p) {
+        fputs(p, stderr);
+        free(p);
+    }
+    fflush(stderr);
+}
+
+static int run_source(struct src *src) {
+    int st = 0;
+    for (;;) {
+        struct arena *a = arena_new(), *outer_arena = arena;
+        arena = a;
+        jmp_buf jb, *outer = on_error;
+        on_error = &jb;
+        struct parser p = {.src = src};
+        int done = 0;
+        if (setjmp(jb) == 0) {
+            if (src->prompt) {
+                reap(1);
+                src->prompt = PS1;
+            }
+            if (peek(&p)->t == T_NEWLINE) {
+                take(&p);
+                hist_commit(0);
+            } else if (peek(&p)->t == T_EOF) {
+                done = 1;
+            } else {
+                struct node *n = parse_list(&p, 1);
+                struct token t = take(&p);
+                if (t.t != T_NEWLINE && t.t != T_EOF) {
+                    syntax(&p, t.t == T_RPAREN ? "unexpected )"
+                               : t.t == T_WORD ? "unexpected word"
+                                               : "unexpected operator");
+                }
+                done = t.t == T_EOF;
+                if (src->prompt) {
+                    hist_commit(n && n->type == N_FUNC);
+                }
+                if (n && !opt_n) {
+                    st = run(n, 0);
+                }
+            }
+        } else {
+            st = last_status;
+            if (interactive && src->prompt && !src->line_start) {
+
+                int c;
+                while ((c = src_getc(src)) != EOF && c != '\n') {
+                }
+            }
+            if (src->prompt) {
+                hist_commit(0);
+            }
+            got_sigint = 0;
+        }
+        on_error = outer;
+        arena = outer_arena;
+        if (!a->keep) {
+            arena_free(a);
+        }
+        if (done || src->eof || exiting || returning) {
+            break;
+        }
+    }
+    return st;
+}
+
+static int run_string(const char *text, const char *name) {
+    (void)name;
+    struct src s = {.str = text, .fd = -1, .line_start = 1};
+    return run_source(&s);
+}
+
+static char *cmd_subst(const char *text) {
+    int p[2];
+    if (pipe(p) != 0) {
+        fail("pipe: %s", strerror(errno));
+    }
+    fflush(nullptr);
+    pid_t pid = fork();
+    if (pid < 0) {
+        fail("fork: %s", strerror(errno));
+    }
+    if (pid == 0) {
+        close(p[0]);
+        move_fd(p[1], STDOUT_FILENO);
+        in_child = 1;
+        job_control = 0;
+        interactive = 0;
+        on_error = nullptr;
+        child_signals();
+        sh_exit(run_string(text, "$(...)"));
+    }
+    close(p[1]);
+    struct str out = {0};
+    sadd(&out, "", 0);
+    char buf[512];
+    ssize_t n;
+    while ((n = read(p[0], buf, sizeof(buf))) != 0) {
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        sadd(&out, buf, (size_t)n);
+    }
+    close(p[0]);
+    int st;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+    }
+    last_status = status_of(st);
+    substs++;
+    while (out.n && out.s[out.n - 1] == '\n') {
+        out.s[--out.n] = '\0';
+    }
+    return out.s;
+}
+
+static const char *find_path(const char *name, char *buf) {
+    const char *path = var_get("PATH");
+    if (!path) {
+        path = "/bin";
+    }
+    for (const char *p = path;;) {
+        const char *e = strchr(p, ':');
+        size_t len = e ? (size_t)(e - p) : strlen(p);
+        snprintf(buf, PATH_MAX, "%.*s%s%s", (int)len, p, len ? "/" : "", name);
+        struct stat st;
+        if (stat(buf, &st) == 0 && S_ISREG(st.st_mode) &&
+            access(buf, X_OK) == 0) {
+            return buf;
+        }
+        if (!e) {
+            return nullptr;
+        }
+        p = e + 1;
+    }
 }
