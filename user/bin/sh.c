@@ -365,12 +365,11 @@ static int edit_line(struct src *s) {
 }
 
 static int src_getc(struct src *s) {
-    // from str
+
     if (s->str) {
         return s->str[s->pos] ? (unsigned char)s->str[s->pos++] : EOF;
     }
 
-    // from vi_edit
     if (!s->eline && s->bpos == s->blen && !s->eof && s->prompt &&
         s->line_start && s->fd == 0 && opt_vi && isatty(STDIN_FILENO) &&
         isatty(STDERR_FILENO) && edit_line(s) == EOF) {
@@ -638,7 +637,6 @@ static struct token lex(struct parser *p) {
 
     struct token t = {.io = -1};
 
-    // operator
     switch (c) {
     case EOF:
         t.t = T_EOF;
@@ -681,7 +679,6 @@ static struct token lex(struct parser *p) {
         return t;
     }
 
-    // word
     struct str b = {0};
     sadd(&b, "", 0);
     for (int first = 1;; first = 0) {
@@ -743,7 +740,6 @@ static struct token lex(struct parser *p) {
         c = pgetc(p);
     }
 
-    // redirection
     bool all_digits = b.n > 0;
     for (size_t i = 0; i < b.n; i++) {
         all_digits &= isdigit((unsigned char)b.s[i]) != 0;
@@ -914,20 +910,20 @@ static void read_heredocs(struct parser *p) {
  */
 
 enum ntype {
-    N_SIMPLE,   // words, assigns, redirs
-    N_PIPE,     // cmds, bang
-    N_AND,      // a, b
-    N_OR,       // a, b
-    N_SEQ,      // a, b
-    N_BG,       // a
-    N_SUBSHELL, // a
-    N_GROUP,    // a
-    N_IF,       // a, b, c
-    N_WHILE,    // a, b
-    N_UNTIL,    // a, b
-    N_FOR,      // name, words, a
-    N_CASE,     // name, items
-    N_FUNC,     // name, a
+    N_SIMPLE,
+    N_PIPE,
+    N_AND,
+    N_OR,
+    N_SEQ,
+    N_BG,
+    N_SUBSHELL,
+    N_GROUP,
+    N_IF,
+    N_WHILE,
+    N_UNTIL,
+    N_FOR,
+    N_CASE,
+    N_FUNC,
 };
 
 struct case_item {
@@ -1377,4 +1373,994 @@ static struct node *parse_list(struct parser *p, int top) {
         }
     }
     return list;
+}
+
+/*
+ * expansion
+ */
+
+#define F_Q   1
+#define F_E   2
+#define F_BRK 4
+#define F_NUL 8
+
+struct xb {
+    char *c;
+    unsigned char *f;
+    size_t n, cap;
+    int at_empty;
+};
+
+static void xput(struct xb *b, char c, int f) {
+    if (b->n == b->cap) {
+        b->cap = b->cap ? b->cap * 2 : 64;
+        b->c = xrealloc(b->c, b->cap);
+        b->f = xrealloc(b->f, b->cap);
+    }
+    b->c[b->n] = c;
+    b->f[b->n++] = (unsigned char)f;
+}
+
+static void xputs(struct xb *b, const char *s, int f) {
+    while (*s) {
+        xput(b, *s++, f);
+    }
+}
+
+static void xfree(struct xb *b) {
+    free(b->c);
+    free(b->f);
+}
+
+#define X_ASSIGN 1
+#define X_HERE   2
+
+static void xscan(const char *s, size_t n, struct xb *b, int quoted, int mode);
+static char *cmd_subst(const char *text);
+static long arith(const char *expr);
+static char *expand_str(const char *w, int mode);
+static int run_string(const char *text, const char *name);
+
+static size_t skip_to(const char *s, size_t n, size_t i, char close) {
+    char open = close == ')' ? '(' : close == '}' ? '{' : 0;
+    int depth = 1;
+    for (size_t k = i + 1; k < n; k++) {
+        char c = s[k];
+        if (c == '\\' && k + 1 < n) {
+            k++;
+        } else if (close == '`') {
+            if (c == '`') {
+                return k;
+            }
+        } else if (c == '\'' && close != '"') {
+            while (++k < n && s[k] != '\'') {
+            }
+        } else if (c == '"' && close != '"') {
+            k = skip_to(s, n, k, '"');
+        } else if (c == '"' && close == '"') {
+            return k;
+        } else if (c == '`') {
+            k = skip_to(s, n, k, '`');
+        } else if (c == '$' && k + 1 < n &&
+                   (s[k + 1] == '(' || s[k + 1] == '{')) {
+            k = skip_to(s, n, k + 1, s[k + 1] == '(' ? ')' : '}');
+        } else if (open && c == open) {
+            depth++;
+        } else if (c == close && --depth == 0) {
+            return k;
+        }
+    }
+    return n;
+}
+
+static const char *ifs() {
+    const char *v = var_get("IFS");
+    return v ? v : " \t\n";
+}
+
+static char *positional(int i) {
+    return i == 0 ? arg0 : i <= nparams ? params[i - 1] : nullptr;
+}
+
+static const char *param_value(const char *name, char *buf, size_t size) {
+    if (!name[1] || isdigit((unsigned char)name[0])) {
+        switch (name[0]) {
+        case '?':
+            snprintf(buf, size, "%d", last_status);
+            return buf;
+        case '$':
+            snprintf(buf, size, "%d", (int)shell_pid);
+            return buf;
+        case '!':
+            if (!last_bg) {
+                return nullptr;
+            }
+            snprintf(buf, size, "%ld", last_bg);
+            return buf;
+        case '#':
+            snprintf(buf, size, "%d", nparams);
+            return buf;
+        case '-': {
+            size_t k = 0;
+            const struct {
+                int *on;
+                char c;
+            } opts[] = {{&opt_a, 'a'}, {&opt_C, 'C'}, {&opt_e, 'e'},
+                        {&opt_f, 'f'}, {&opt_n, 'n'}, {&opt_u, 'u'},
+                        {&opt_v, 'v'}, {&opt_x, 'x'}, {&opt_b, 'b'},
+                        {&opt_h, 'h'}, {&opt_m, 'm'}, {&interactive, 'i'}};
+            for (size_t i = 0;
+                 i < sizeof(opts) / sizeof(opts[0]) && k + 1 < size; i++) {
+                if (*opts[i].on) {
+                    buf[k++] = opts[i].c;
+                }
+            }
+            buf[k] = '\0';
+            return buf;
+        }
+        }
+        if (isdigit((unsigned char)name[0])) {
+            return positional(atoi(name));
+        }
+    }
+    return var_get(name);
+}
+
+static void put_value(struct xb *b, const char *v, bool quoted) {
+    xputs(b, v, quoted ? F_Q : F_E);
+}
+
+static void put_params(struct xb *b, char which, bool quoted) {
+    if (which == '@' && quoted) {
+        if (!nparams) {
+            b->at_empty = 1;
+        }
+        for (int i = 0; i < nparams; i++) {
+            if (i) {
+                xput(b, '\0', F_BRK);
+            }
+            xputs(b, params[i], F_Q);
+            if (!params[i][0]) {
+                xput(b, '\0', F_NUL);
+            }
+        }
+        return;
+    }
+    if (quoted) {
+        const char *sep = ifs();
+        for (int i = 0; i < nparams; i++) {
+            if (i && *sep) {
+                xput(b, *sep, F_Q);
+            }
+            xputs(b, params[i], F_Q);
+        }
+        return;
+    }
+    for (int i = 0; i < nparams; i++) {
+        if (i) {
+            xput(b, '\0', F_BRK);
+        }
+        xputs(b, params[i], F_E);
+    }
+}
+
+static char *xjoin(struct xb *b) {
+    struct str s = {0};
+    sadd(&s, "", 0);
+    for (size_t i = 0; i < b->n; i++) {
+        if (b->f[i] & F_BRK) {
+            sputc(&s, ' ');
+        } else if (!(b->f[i] & F_NUL)) {
+            sputc(&s, b->c[i]);
+        }
+    }
+    return s.s;
+}
+
+static char *xpattern(struct xb *b) {
+    struct str s = {0};
+    sadd(&s, "", 0);
+    for (size_t i = 0; i < b->n; i++) {
+        if (b->f[i] & (F_BRK | F_NUL)) {
+            continue;
+        }
+        char c = b->c[i];
+        if ((b->f[i] & F_Q) && strchr("*?[]\\", c)) {
+            sputc(&s, '\\');
+        }
+        sputc(&s, c);
+    }
+    return s.s;
+}
+
+static struct xb xsub(const char *s, size_t n, bool quoted) {
+    struct xb b = {0};
+    xscan(s, n, &b, quoted, 0);
+    return b;
+}
+
+static char *trim(const char *v, const char *pat, bool suffix, bool largest) {
+    size_t n = strlen(v);
+    char *cp = xstrdup(v);
+    char *res = nullptr;
+    for (size_t k = 0; k <= n && !res; k++) {
+        size_t len = largest ? n - k : k;
+        if (!suffix) {
+            char save = cp[len];
+            cp[len] = '\0';
+            if (fnmatch(pat, cp, 0) == 0) {
+                cp[len] = save;
+                res = xstrdup(v + len);
+            }
+            cp[len] = save;
+        } else if (fnmatch(pat, v + n - len, 0) == 0) {
+            res = xstrdup(v);
+            res[n - len] = '\0';
+        }
+    }
+    free(cp);
+    return res ? res : xstrdup(v);
+}
+
+static void put_word(const char *w, size_t n, struct xb *b, bool quoted) {
+    if (quoted) {
+        xscan(w, n, b, 1, 0);
+        return;
+    }
+    struct xb t = {0};
+    xscan(w, n, &t, 0, 0);
+    for (size_t i = 0; i < t.n; i++) {
+        xput(b, t.c[i], t.f[i] ? t.f[i] : F_E);
+    }
+    b->at_empty |= t.at_empty;
+    xfree(&t);
+}
+
+static void param_braced(const char *s, size_t n, struct xb *b, bool quoted) {
+    char buf[64];
+    char name[256];
+    size_t i = 0;
+    int length = 0;
+    if (n > 1 && s[0] == '#' && !strchr(":-=?+%#", s[1])) {
+        length = 1;
+        i = 1;
+    } else if (n > 1 && s[0] == '#' && s[1] == '#') {
+        length = 1;
+        i = 1;
+    }
+    size_t start = i;
+    if (i < n && (isalpha((unsigned char)s[i]) || s[i] == '_')) {
+        while (i < n && (isalnum((unsigned char)s[i]) || s[i] == '_')) {
+            i++;
+        }
+    } else if (i < n && isdigit((unsigned char)s[i])) {
+        while (i < n && isdigit((unsigned char)s[i])) {
+            i++;
+        }
+    } else if (i < n && strchr("@*#?-$!0", s[i])) {
+        i++;
+    } else {
+        fail("${%.*s}: bad substitution", (int)n, s);
+    }
+    if (i - start >= sizeof(name)) {
+        fail("${...}: name too long");
+    }
+    memcpy(name, s + start, i - start);
+    name[i - start] = '\0';
+    bool all = !strcmp(name, "@") || !strcmp(name, "*");
+
+    if (length) {
+        if (i != n) {
+            fail("${%.*s}: bad substitution", (int)n, s);
+        }
+        const char *v = param_value(name, buf, sizeof(buf));
+        if (!v && opt_u && !all) {
+            fail("%s: parameter not set", name);
+        }
+        char num[24];
+        snprintf(num, sizeof(num), "%zu",
+                 all ? (size_t)nparams
+                 : v ? strlen(v)
+                     : 0);
+        put_value(b, num, quoted);
+        return;
+    }
+    if (i == n) {
+        const char *v = all ? nullptr : param_value(name, buf, sizeof(buf));
+        if (all) {
+            put_params(b, name[0], quoted);
+        } else if (v) {
+            put_value(b, v, quoted);
+        } else if (opt_u) {
+            fail("%s: parameter not set", name);
+        }
+        return;
+    }
+
+    bool colon = s[i] == ':';
+    i += colon;
+    if (i >= n) {
+        fail("${%.*s}: bad substitution", (int)n, s);
+    }
+    char op = s[i++];
+    bool twice = false;
+    if ((op == '%' || op == '#') && !colon && i < n && s[i] == op) {
+        twice = true;
+        i++;
+    }
+    const char *word = s + i;
+    size_t wlen = n - i;
+    const char *v =
+        all ? (nparams ? "x" : nullptr) : param_value(name, buf, sizeof(buf));
+    bool set = v && (!colon || *v || (all && nparams));
+    if (all && nparams && colon) {
+        set = nparams > 1 || params[0][0];
+    }
+
+    switch (op) {
+    case '-':
+    case '=':
+        if (set) {
+            if (all) {
+                put_params(b, name[0], quoted);
+            } else {
+                put_value(b, v, quoted);
+            }
+            return;
+        }
+        if (op == '-') {
+            put_word(word, wlen, b, quoted);
+            return;
+        }
+        if (!is_name(name)) {
+            fail("${%s=...}: cannot assign to it", name);
+        }
+        {
+            struct xb w = xsub(word, wlen, 1);
+            char *val = xjoin(&w);
+            xfree(&w);
+            var_set(name, val, 0);
+            put_value(b, val, quoted);
+            free(val);
+        }
+        return;
+    case '?':
+        if (set) {
+            if (all) {
+                put_params(b, name[0], quoted);
+            } else {
+                put_value(b, v, quoted);
+            }
+            return;
+        }
+        {
+            struct xb w = xsub(word, wlen, 1);
+            char *msg = xjoin(&w);
+            xfree(&w);
+            fail("%s: %s", name, *msg ? msg : "parameter null or not set");
+            ;
+        }
+    case '+':
+        if (set) {
+            put_word(word, wlen, b, quoted);
+        }
+        return;
+    case '%':
+    case '#': {
+        if (colon) {
+            fail("${%.*s}: bad substitution", (int)n, s);
+        }
+        if (!v && !all) {
+            if (opt_u) {
+                fail("%s: parameter not set", name);
+            }
+            return;
+        }
+        struct xb w = xsub(word, wlen, 0);
+        char *pat = xpattern(&w);
+        xfree(&w);
+        if (all) {
+            char **old = params;
+            char **cut = xmalloc((size_t)(nparams + 1) * sizeof(*cut));
+            for (int k = 0; k < nparams; k++) {
+                cut[k] = trim(old[k], pat, op == '%', twice);
+            }
+            params = cut;
+            put_params(b, name[0], quoted);
+            params = old;
+            for (int k = 0; k < nparams; k++) {
+                free(cut[k]);
+            }
+            free(cut);
+            free(pat);
+            return;
+        }
+        char *r = trim(v, pat, op == '%', twice);
+        put_value(b, r, quoted);
+        free(pat);
+        free(r);
+        return;
+    }
+    }
+    fail("${%.*s}: bad substitution", (int)n, s);
+}
+
+static void dollar(const char *s, size_t n, size_t *i, struct xb *b,
+                   bool quoted) {
+    size_t k = *i + 1;
+    char buf[64];
+    if (k >= n) {
+        xput(b, '$', quoted ? F_Q : 0);
+        *i = k;
+        return;
+    }
+    char c = s[k];
+    if (c == '{') {
+        size_t end = skip_to(s, n, k, '}');
+        param_braced(s + k + 1, end - k - 1, b, quoted);
+        *i = end + 1;
+        return;
+    }
+    if (c == '(' && k + 1 < n && s[k + 1] == '(') {
+        size_t end = skip_to(s, n, k, ')');
+        struct xb e = xsub(s + k + 2, end - k - 3, 1);
+        char *txt = xjoin(&e);
+        xfree(&e);
+        snprintf(buf, sizeof(buf), "%ld", arith(txt));
+        free(txt);
+        put_value(b, buf, quoted);
+        *i = end + 1;
+        return;
+    }
+    if (c == '(') {
+        size_t end = skip_to(s, n, k, ')');
+        char *text = strndup(s + k + 1, end - k - 1);
+        char *out = cmd_subst(text);
+        free(text);
+        put_value(b, out, quoted);
+        free(out);
+        *i = end + 1;
+        return;
+    }
+    char name[256];
+    if (isalpha((unsigned char)c) || c == '_') {
+        size_t e = k;
+        while (e < n && (isalnum((unsigned char)s[e]) || s[e] == '_')) {
+            e++;
+        }
+        size_t len = e - k < sizeof(name) - 1 ? e - k : sizeof(name) - 1;
+        memcpy(name, s + k, len);
+        name[len] = '\0';
+        const char *v = var_get(name);
+        if (v) {
+            put_value(b, v, quoted);
+        } else if (opt_u) {
+            fail("%s: parameter not set", name);
+        }
+        *i = e;
+        return;
+    }
+    if (c == '@' || c == '*') {
+        put_params(b, c, quoted);
+        *i = k + 1;
+        return;
+    }
+    if (isdigit((unsigned char)c) || strchr("?$!#-", c)) {
+        name[0] = c;
+        name[1] = '\0';
+        const char *v = param_value(name, buf, sizeof(buf));
+        if (v) {
+            put_value(b, v, quoted);
+        } else if (opt_u) {
+            fail("$%c: parameter not set", c);
+        }
+        *i = k + 1;
+        return;
+    }
+    xput(b, '$', quoted ? F_Q : 0);
+    *i = k;
+}
+
+static void tilde(const char *s, size_t n, size_t *i, struct xb *b, int mode) {
+    size_t e = *i + 1;
+    while (e < n && s[e] != '/' && !(mode & X_ASSIGN && s[e] == ':')) {
+        if (strchr("'\"\\$`", s[e])) {
+            xput(b, '~', 0);
+            (*i)++;
+            return;
+        }
+        e++;
+    }
+    const char *home = nullptr;
+    if (e == *i + 1) {
+        home = var_get("HOME");
+    } else {
+        char *user = strndup(s + *i + 1, e - *i - 1);
+        struct passwd *pw = getpwnam(user);
+        free(user);
+        home = pw ? pw->pw_dir : nullptr;
+    }
+    if (!home) {
+        xput(b, '~', 0);
+        (*i)++;
+        return;
+    }
+    xputs(b, home, F_Q);
+    *i = e;
+}
+
+static void xscan(const char *s, size_t n, struct xb *b, int quoted, int mode) {
+    for (size_t i = 0; i < n;) {
+        char c = s[i];
+        if (c == '\'' && !quoted) {
+            size_t end = i + 1;
+            while (end < n && s[end] != '\'') {
+                end++;
+            }
+            if (end == i + 1) {
+                xput(b, 0, F_NUL);
+            }
+            for (size_t k = i + 1; k < end; k++) {
+                xput(b, s[k], F_Q);
+            }
+            i = end + 1;
+        } else if (c == '"' && !quoted) {
+            size_t end = skip_to(s, n, i, '"');
+            size_t before = b->n;
+            int was = b->at_empty;
+            b->at_empty = 0;
+            xscan(s + i + 1, end - i - 1, b, 1, mode);
+            if (b->n == before && !b->at_empty) {
+                xput(b, 0, F_NUL);
+            }
+            b->at_empty |= was;
+            i = end + 1;
+        } else if (c == '\\') {
+            if (i + 1 >= n) {
+                xput(b, '\\', F_Q);
+                i++;
+            } else if (!quoted) {
+                xput(b, s[i + 1], F_Q);
+                i += 2;
+            } else if (strchr((mode & X_HERE) ? "$`\\\n" : "$`\"\\\n",
+                              s[i + 1])) {
+                if (s[i + 1] != '\n') {
+                    xput(b, s[i + 1], F_Q);
+                }
+                i += 2;
+            } else {
+                xput(b, '\\', F_Q);
+                i++;
+            }
+        } else if (c == '$') {
+            dollar(s, n, &i, b, quoted);
+        } else if (c == '`') {
+            size_t end = skip_to(s, n, i, '`');
+            struct str t = {0};
+            sadd(&t, "", 0);
+            for (size_t k = i + 1; k < end; k++) {
+                if (s[k] == '\\' && k + 1 < end &&
+                    (strchr("$`\\", s[k + 1]) || (quoted && s[k + 1] == '"'))) {
+                    k++;
+                }
+                sputc(&t, s[k]);
+            }
+            char *out = cmd_subst(t.s);
+            free(t.s);
+            put_value(b, out, quoted);
+            free(out);
+            i = end + 1;
+        } else if (c == '~' && !quoted &&
+                   (i == 0 || ((mode & X_ASSIGN) &&
+                               (s[i - 1] == ':' || s[i - 1] == '=')))) {
+            tilde(s, n, &i, b, mode);
+        } else {
+            xput(b, c, quoted ? F_Q : 0);
+            i++;
+        }
+    }
+}
+
+/*
+ * fields
+ */
+
+struct fields {
+    char **v;
+    int n;
+};
+
+static void add_field(struct fields *f, char *s) {
+    f->v = xrealloc(f->v, (size_t)(f->n + 2) * sizeof(*f->v));
+    f->v[f->n++] = s;
+    f->v[f->n] = nullptr;
+}
+
+static void free_fields(struct fields *f) {
+    for (int i = 0; i < f->n; i++) {
+        free(f->v[i]);
+    }
+    free(f->v);
+    f->v = nullptr;
+    f->n = 0;
+}
+
+static void glob_field(struct xb *b, size_t from, size_t to,
+                       struct fields *out) {
+    struct str lit = {0}, pat = {0};
+    sadd(&lit, "", 0);
+    sadd(&pat, "", 0);
+    int magic = 0;
+    for (size_t i = from; i < to; i++) {
+        if (b->f[i] & (F_NUL | F_BRK)) {
+            continue;
+        }
+        char c = b->c[i];
+        sputc(&lit, c);
+        if (b->f[i] & F_Q) {
+            if (strchr("*?[]\\", c)) {
+                sputc(&pat, '\\');
+            }
+        } else if (c == '*' || c == '?' || c == '[') {
+            magic = 1;
+        }
+        sputc(&pat, c);
+    }
+    glob_t g;
+    if (magic && !opt_f && glob(pat.s, 0, nullptr, &g) == 0) {
+        for (size_t i = 0; i < g.gl_pathc; i++) {
+            add_field(out, xstrdup(g.gl_pathv[i]));
+        }
+        globfree(&g);
+        free(lit.s);
+    } else {
+        add_field(out, lit.s);
+    }
+    free(pat.s);
+}
+
+static void split(struct xb *b, struct fields *out) {
+    const char *sep = ifs();
+    size_t start = 0;
+    int have = 0;
+    for (size_t i = 0; i <= b->n;) {
+        if (i == b->n) {
+            if (have) {
+                glob_field(b, start, i, out);
+            }
+            break;
+        }
+        int f = b->f[i];
+        if (f & F_BRK) {
+            if (have || !b->at_empty) {
+                if (have) {
+                    glob_field(b, start, i, out);
+                }
+            }
+            start = ++i;
+            have = 0;
+            continue;
+        }
+        if ((f & F_E) && *sep && strchr(sep, b->c[i]) && b->c[i]) {
+            size_t end = i;
+            int ws = isspace((unsigned char)b->c[i]);
+            while (end < b->n && (b->f[end] & F_E) && strchr(sep, b->c[end]) &&
+                   b->c[end] && isspace((unsigned char)b->c[end])) {
+                end++;
+            }
+            if (end < b->n && (b->f[end] & F_E) && b->c[end] &&
+                strchr(sep, b->c[end]) && !isspace((unsigned char)b->c[end])) {
+                ws = 0;
+                end++;
+                while (end < b->n && (b->f[end] & F_E) && b->c[end] &&
+                       strchr(sep, b->c[end]) &&
+                       isspace((unsigned char)b->c[end])) {
+                    end++;
+                }
+            }
+            if (have || !ws) {
+                if (have) {
+                    glob_field(b, start, i, out);
+                } else {
+                    add_field(out, xstrdup(""));
+                }
+            }
+            start = i = end;
+            have = 0;
+            continue;
+        }
+        have = 1;
+        i++;
+    }
+}
+
+static void expand_fields(const char *w, struct fields *out) {
+    struct xb b = {0};
+    xscan(w, strlen(w), &b, 0, 0);
+    split(&b, out);
+    xfree(&b);
+}
+
+static char *expand_str(const char *w, int mode) {
+    struct xb b = {0};
+    xscan(w, strlen(w), &b, (mode & X_HERE) != 0, mode);
+    char *s = xjoin(&b);
+    xfree(&b);
+    return s;
+}
+
+static char *expand_pattern(const char *w) {
+    struct xb b = {0};
+    xscan(w, strlen(w), &b, 0, 0);
+    char *s = xpattern(&b);
+    xfree(&b);
+    return s;
+}
+
+/*
+ * arithmetic
+ */
+
+struct ar {
+    const char *p;
+    int noeval;
+};
+
+static long ar_assign(struct ar *a);
+
+static void ar_space(struct ar *a) {
+    while (isspace((unsigned char)*a->p)) {
+        a->p++;
+    }
+}
+
+static int ar_op(struct ar *a, const char *op) {
+    ar_space(a);
+    size_t n = strlen(op);
+    if (strncmp(a->p, op, n)) {
+        return 0;
+    }
+
+    char next = a->p[n];
+    if ((n == 1 && strchr("<>&|=!", op[0]) && next == '=' && op[0] != '=' &&
+         op[0] != '!') ||
+        (n == 1 && (op[0] == '<' || op[0] == '>') && next == op[0]) ||
+        (n == 1 && (op[0] == '&' || op[0] == '|') && next == op[0]) ||
+        (n == 1 && op[0] == '=' && next == '=') ||
+        (n == 1 && op[0] == '!' && next == '=') ||
+        (n == 1 && strchr("*/%+-^", op[0]) && next == '=')) {
+        return 0;
+    }
+    if (n == 2 && (op[0] == '<' || op[0] == '>') && op[1] == op[0] &&
+        next == '=') {
+        return 0;
+    }
+    a->p += n;
+    return 1;
+}
+
+static long ar_number(const char *s, const char **end) {
+    errno = 0;
+    long v = strtol(s, (char **)end, 0);
+    return v;
+}
+
+static long var_number(const char *name) {
+    const char *v = var_get(name);
+    if (!v || !*v) {
+        if (!v && opt_u) {
+            fail("%s: parameter not set", name);
+        }
+        return 0;
+    }
+    const char *end;
+    while (isspace((unsigned char)*v)) {
+        v++;
+    }
+    long n = ar_number(v, &end);
+    while (isspace((unsigned char)*end)) {
+        end++;
+    }
+    if (*end) {
+        fail("%s: not a number: %s", name, v);
+    }
+    return n;
+}
+
+static long ar_primary(struct ar *a) {
+    ar_space(a);
+    if (ar_op(a, "(")) {
+        long v = ar_assign(a);
+        if (!ar_op(a, ")")) {
+            fail("arithmetic: expected )");
+        }
+        return v;
+    }
+    if (isdigit((unsigned char)*a->p)) {
+        const char *end;
+        long v = ar_number(a->p, &end);
+        if (isalnum((unsigned char)*end)) {
+            fail("arithmetic: bad number");
+        }
+        a->p = end;
+        return v;
+    }
+    if (isalpha((unsigned char)*a->p) || *a->p == '_') {
+        const char *s = a->p;
+        while (isalnum((unsigned char)*a->p) || *a->p == '_') {
+            a->p++;
+        }
+        char *name = strndup(s, (size_t)(a->p - s));
+        long v = var_number(name);
+        free(name);
+        return v;
+    }
+    fail("arithmetic: syntax error near \"%s\"", a->p);
+}
+
+static long ar_unary(struct ar *a) {
+    if (ar_op(a, "!")) {
+        return !ar_unary(a);
+    }
+    if (ar_op(a, "~")) {
+        return ~ar_unary(a);
+    }
+    if (ar_op(a, "-")) {
+        return -ar_unary(a);
+    }
+    if (ar_op(a, "+")) {
+        return ar_unary(a);
+    }
+    return ar_primary(a);
+}
+
+static long ar_binary(struct ar *a, int level);
+
+static const char *const levels[][5] = {
+    {"||"},
+    {"&&"},
+    {"|"},
+    {"^"},
+    {"&"},
+    {"==", "!="},
+    {"<=", ">=", "<", ">"},
+    {"<<", ">>"},
+    {"+", "-"},
+    {"*", "/", "%"},
+};
+#define NLEVELS ((int)(sizeof(levels) / sizeof(*levels)))
+
+static long ar_apply(struct ar *a, const char *op, long l, long r) {
+    if (!strcmp(op, "/") || !strcmp(op, "%")) {
+        if (!r) {
+            if (a->noeval) {
+                return 0;
+            }
+            fail("arithmetic: division by zero");
+        }
+        if (l == LONG_MIN && r == -1) {
+            return op[0] == '/' ? l : 0;
+        }
+        return op[0] == '/' ? l / r : l % r;
+    }
+    switch (op[0]) {
+    case '*':
+        return (long)((unsigned long)l * (unsigned long)r);
+    case '+':
+        return (long)((unsigned long)l + (unsigned long)r);
+    case '-':
+        return (long)((unsigned long)l - (unsigned long)r);
+    case '<':
+        return op[1] == '<'   ? (long)((unsigned long)l << (r & 63))
+               : op[1] == '=' ? l <= r
+                              : l < r;
+    case '>':
+        return op[1] == '>' ? l >> (r & 63) : op[1] == '=' ? l >= r : l > r;
+    case '=':
+        return l == r;
+    case '!':
+        return l != r;
+    case '&':
+        return l & r;
+    case '^':
+        return l ^ r;
+    case '|':
+        return l | r;
+    }
+    return 0;
+}
+
+static long ar_binary(struct ar *a, int level) {
+    if (level == NLEVELS) {
+        return ar_unary(a);
+    }
+    long l = ar_binary(a, level + 1);
+    for (;;) {
+        const char *op = NULL;
+        for (int k = 0; k < 5 && levels[level][k]; k++) {
+            if (ar_op(a, levels[level][k])) {
+                op = levels[level][k];
+                break;
+            }
+        }
+        if (!op) {
+            return l;
+        }
+        if (!strcmp(op, "&&") || !strcmp(op, "||")) {
+            int skip = op[0] == '&' ? !l : !!l;
+            a->noeval += skip;
+            long r = ar_binary(a, level + 1);
+            a->noeval -= skip;
+            l = op[0] == '&' ? (l && r) : (l || r);
+            continue;
+        }
+        l = ar_apply(a, op, l, ar_binary(a, level + 1));
+    }
+}
+
+static long ar_cond(struct ar *a) {
+    long c = ar_binary(a, 0);
+    if (!ar_op(a, "?")) {
+        return c;
+    }
+    a->noeval += !c;
+    long t = ar_assign(a);
+    a->noeval -= !c;
+    if (!ar_op(a, ":")) {
+        fail("arithmetic: expected :");
+    }
+    a->noeval += !!c;
+    long f = ar_cond(a);
+    a->noeval -= !!c;
+    return c ? t : f;
+}
+
+static long ar_assign(struct ar *a) {
+    ar_space(a);
+    const char *save = a->p;
+    if (isalpha((unsigned char)*a->p) || *a->p == '_') {
+        const char *s = a->p;
+        while (isalnum((unsigned char)*a->p) || *a->p == '_') {
+            a->p++;
+        }
+        size_t len = (size_t)(a->p - s);
+        ar_space(a);
+        static const char *const ops[] = {
+            "<<=", ">>=", "*=", "/=", "%=", "+=", "-=", "&=", "^=", "|=", "="};
+        for (size_t k = 0; k < sizeof(ops) / sizeof(*ops); k++) {
+            size_t ol = strlen(ops[k]);
+            if (!strncmp(a->p, ops[k], ol) && !(ol == 1 && a->p[1] == '=')) {
+                a->p += ol;
+                char *name = strndup(s, len);
+                long r = ar_assign(a);
+                long v = r;
+                if (ol > 1) {
+                    char op[3] = {
+                        ops[k][0],
+                        ops[k][0] == '<' || ops[k][0] == '>' ? ops[k][1] : 0,
+                        0};
+                    v = ar_apply(a, op, var_number(name), r);
+                }
+                if (!a->noeval) {
+                    char num[24];
+                    snprintf(num, sizeof(num), "%ld", v);
+                    var_set(name, num, 0);
+                }
+                free(name);
+                return v;
+            }
+        }
+        a->p = save;
+    }
+    return ar_cond(a);
+}
+
+static long arith(const char *expr) {
+    struct ar a = {expr, 0};
+    long v = ar_assign(&a);
+    ar_space(&a);
+    if (*a.p) {
+        fail("arithmetic: syntax error near \"%s\"", a.p);
+    }
+    return v;
 }
