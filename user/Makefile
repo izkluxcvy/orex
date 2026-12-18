@@ -32,8 +32,13 @@ LIB_OBJS := lib/crt0.o lib/ulib.o
 PROGS := init cat id ls fs share
 LIBC_PROGS := hello thr uni tac pf num std when tick lim walk sel pat lk users pw wio conv msg fp mt sf sysi odd
 LIBC_PROGS += sh
-LIBC_PROGS += run rnd
+LIBC_PROGS += run rnd bsd
 SH_LINKS := test [ printf echo true false pwd cd read umask wait getopts type command fc hash jobs fg bg alias unalias ulimit
+
+COMPAT := compat/libcompat.a
+COMPAT_OBJS := $(patsubst %.c,%.o,$(shell find compat/src -name '*.c'))
+COMPAT_INC := -isystem compat/include
+UTIL_CFLAGS := $(BASE_CFLAGS) -nostdlibinc $(COMPAT_INC) -isystem libc/include $(SSP)
 
 LIBC := libc/libc.a
 CRT1 := libc/crt/crt1.o
@@ -48,6 +53,7 @@ STATIC := $(shell find root -type f)
 OBJS := $(LIB_OBJS) $(PROGS:%=bin/%.o) $(LIBC_PROGS:%=bin/%.o)
 OBJS += $(CRT1) $(LIBC_OBJS)
 OBJS += bin/shedit.o
+OBJS += $(COMPAT_OBJS)
 
 .PHONY: all
 
@@ -65,15 +71,20 @@ $(ROOT)/bin/sh: $(sh_EXTRA)
 bin/shedit.o: CFLAGS := $(APP_CFLAGS)
 
 $(LIBC_OBJS) $(CRT1): CFLAGS := $(LIBC_CFLAGS)
-$(LIBC_PROGS:%=bin/%.o): CFLAGS := $(APP_CFLAGS)
+$(LIBC_PROGS:%=bin/%.o): CFLAGS := $(UTIL_CFLAGS)
+$(COMPAT_OBJS): CFLAGS := $(filter-out -std=c23,$(UTIL_CFLAGS)) -std=gnu17 -w
 
 $(LIBC): $(LIBC_OBJS)
 	rm -f $@
 	$(AR) rcs $@ $^
 
-$(LIBC_BINS): $(ROOT)/bin/%: bin/%.o $(CRT1) $(LIBC) user.ld
+$(COMPAT): $(COMPAT_OBJS)
+	rm -f $@
+	$(AR) rcs $@ $^
+
+$(LIBC_BINS): $(ROOT)/bin/%: bin/%.o $(CRT1) $(COMPAT) $(LIBC) user.ld
 	mkdir -p $(dir $@)
-	$(LD) $(LDFLAGS) -o $@ $(CRT1) $< $($*_EXTRA) $(LIBC)
+	$(LD) $(LDFLAGS) -o $@ $(CRT1) $< $($*_EXTRA) $(COMPAT) $(LIBC)
 
 $(TARGET): owners tools/mkcpio.py $(BINS) $(STATIC)
 	mkdir -p $(ROOT)

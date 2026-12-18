@@ -2,6 +2,7 @@
 /.cache/
 compile_commands.json
 libc.a
+libcompat.a
 *.d
 *.o
 *.o64
