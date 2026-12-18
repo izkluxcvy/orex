@@ -163,9 +163,14 @@ static int load_program(struct vmspace *vm, const char *path,
         return err;
     }
     struct exec_image img;
+    struct exec_layout l;
+    exec_layout(vm, &l);
     char *interp = kmalloc(EXEC_INTERP_MAX);
-    err =
-        interp ? exec_load(vm, file, EXEC_PIE_BASE, &img, interp, 1) : -ENOMEM;
+    err = interp ? exec_load(vm, file, l.pie_base, &img, interp, 1) : -ENOMEM;
+    if (!err) {
+        vm->brk_base += l.brk_gap;
+        vm->brk = vm->brk_base;
+    }
     uintptr_t start = img.entry;
     img.interp_base = 0;
     if (!err && interp[0]) {
@@ -173,7 +178,7 @@ static int load_program(struct vmspace *vm, const char *path,
         struct exec_image li;
         err = vfs_exec_open(interp, &ld);
         if (!err) {
-            err = exec_load(vm, ld, EXEC_INTERP_BASE, &li, nullptr, 0);
+            err = exec_load(vm, ld, l.interp_base, &li, nullptr, 0);
             vnode_put(ld);
         }
         start = li.entry;

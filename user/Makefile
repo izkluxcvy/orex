@@ -32,7 +32,7 @@ LIB_OBJS := lib/crt0.o lib/ulib.o
 PROGS := init cat id ls fs share
 LIBC_PROGS := hello thr uni tac pf num std when tick lim walk sel pat lk users pw wio conv msg fp mt sf sysi odd
 LIBC_PROGS += sh
-LIBC_PROGS += run
+LIBC_PROGS += run rnd
 SH_LINKS := test [ printf echo true false pwd cd read umask wait getopts type command fc hash jobs fg bg alias unalias ulimit
 
 LIBC := libc/libc.a

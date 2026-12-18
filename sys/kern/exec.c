@@ -1,12 +1,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <cmdline.h>
 #include <cred.h>
 #include <elf.h>
 #include <errno.h>
 #include <exec.h>
 #include <kmalloc.h>
 #include <memcpy.h>
+#include <random.h>
 #include <resource.h>
 #include <uaccess.h>
 #include <vfs.h>
@@ -39,6 +41,26 @@ static int bad_segment(const Elf64_Phdr *ph, uint64_t file_size) {
 static int segment_prot(uint32_t flags) {
     return ((flags & PF_R) ? PROT_READ : 0) |
            ((flags & PF_W) ? PROT_WRITE : 0) | ((flags & PF_X) ? PROT_EXEC : 0);
+}
+
+static uintptr_t pages(uint64_t r, int bits) {
+    return (uintptr_t)(r & ((1ULL << bits) - 1)) * PAGE_SIZE;
+}
+
+void exec_layout(struct vmspace *vm, struct exec_layout *l) {
+    static int off = -1;
+    if (off < 0) {
+        off = cmdline_get("norandmaps", nullptr, 0);
+    }
+    uint64_t r[4] = {0};
+    if (!off) {
+        random_fill(r, sizeof(r));
+    }
+    vm->stack_top = USER_STACK_TOP - pages(r[0], 18);
+    vm->mmap_top = vm->stack_top - USER_STACK_MAX - MMAP_GAP - pages(r[1], 27);
+    l->interp_base = EXEC_INTERP_BASE - pages(r[2], 26);
+    l->pie_base = EXEC_PIE_BASE + pages(r[3], 28);
+    l->brk_gap = pages(r[3] >> 32, 13);
 }
 
 int exec_load(struct vmspace *vm, struct vnode *vn, uintptr_t base,
@@ -223,7 +245,8 @@ int exec_setup_stack(struct vmspace *vm, const struct exec_args *a,
         pathlen++;
     }
     uintptr_t execfn = top - (pathlen + 1);
-    uintptr_t strings = (execfn - a->len) & ~(uintptr_t)15;
+    uintptr_t random = (execfn - 16) & ~(uintptr_t)15;
+    uintptr_t strings = (random - a->len) & ~(uintptr_t)15;
 
     uint64_t aux[] = {
         AT_PHDR,   img->phdr,
@@ -240,6 +263,7 @@ int exec_setup_stack(struct vmspace *vm, const struct exec_args *a,
         AT_HWCAP,  cpuid(1).d,
         AT_CLKTCK, 100,
         AT_SECURE, c->euid != c->ruid || c->egid != c->rgid,
+        AT_RANDOM, random,
         AT_EXECFN, execfn,
         AT_NULL,   0,
     };
@@ -271,7 +295,12 @@ int exec_setup_stack(struct vmspace *vm, const struct exec_args *a,
     vec[n++] = 0;
     memcpy(&vec[n], aux, sizeof(aux));
 
+    uint8_t rnd[16];
+    random_fill(rnd, sizeof(rnd));
     err = vm_write(vm, execfn, path, pathlen + 1);
+    if (!err) {
+        err = vm_write(vm, random, rnd, sizeof(rnd));
+    }
     if (!err) {
         err = vm_write(vm, strings, a->buf, a->len);
     }

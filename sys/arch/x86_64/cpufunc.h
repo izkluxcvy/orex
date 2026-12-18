@@ -10,7 +10,7 @@ static inline struct cpuid cpuid(uint32_t leaf) {
     struct cpuid r;
     __asm__ __volatile__("cpuid"
                          : "=a"(r.a), "=b"(r.b), "=c"(r.c), "=d"(r.d)
-                         : "a"(leaf));
+                         : "a"(leaf), "c"(0));
     return r;
 }
 

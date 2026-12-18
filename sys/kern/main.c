@@ -16,6 +16,7 @@
 #include <printf.h>
 #include <proc.h>
 #include <ramfs.h>
+#include <random.h>
 #include <sched.h>
 #include <thread.h>
 #include <tmpfs.h>
@@ -40,10 +41,12 @@ void kern_main(struct boot_info *boot_info) {
     mm_init(&bi);
     console_init(&bi.fb);
     sched_init();
+    random_init();
     machdep_init_late();
     time_init();
     pci_init();
     virtio_blk_init();
+    virtio_rng_init();
 
     blk_scan_partitions();
     char console[16];

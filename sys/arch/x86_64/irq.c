@@ -1,6 +1,7 @@
 #include <stdint.h>
 
 #include <printf.h>
+#include <random.h>
 #include <sched.h>
 
 #include "apic.h"
@@ -44,6 +45,7 @@ void irq_dispatch(struct trapframe *tf) {
     }
 
     apic_eoi();
+    random_irq(vector);
 
     sched_preempt();
 }

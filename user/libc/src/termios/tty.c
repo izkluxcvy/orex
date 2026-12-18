@@ -64,3 +64,15 @@ char *ttyname(int fd) {
     }
     return buf;
 }
+
+int getentropy(void *buf, size_t n) {
+    if (n > 256) {
+        errno = EINVAL;
+        return -1;
+    }
+    long r;
+    do {
+        r = __syscall3(SYS_getrandom, (long)buf, (long)n, 0);
+    } while (r == -EINTR);
+    return r == (long)n ? 0 : (int)__syscall_ret(r < 0 ? r : -EIO);
+}

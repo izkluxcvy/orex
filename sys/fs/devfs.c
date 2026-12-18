@@ -10,6 +10,7 @@
 #include <memcpy.h>
 #include <memset.h>
 #include <proc.h>
+#include <random.h>
 #include <tty.h>
 #include <uaccess.h>
 #include <vfs.h>
@@ -102,10 +103,14 @@ static long full_write(struct file *f, const void *buf, size_t n) {
 static long fill_read(void *ubuf, size_t n, int random) {
     char chunk[256];
     size_t done = 0;
-    (void)random;
-    memset(chunk, 0, sizeof(chunk));
+    if (!random) {
+        memset(chunk, 0, sizeof(chunk));
+    }
     while (done < n) {
-        size_t k = n - done < sizeof(chunk) ? n = done : sizeof(chunk);
+        size_t k = n - done < sizeof(chunk) ? n - done : sizeof(chunk);
+        if (random) {
+            random_fill(chunk, k);
+        }
         if (copy_to_user((char *)ubuf + done, chunk, k) != 0) {
             return done ? (long)done : -EFAULT;
         }
@@ -119,6 +124,37 @@ static long zero_read(struct file *f, void *buf, size_t n) {
     return fill_read(buf, n, 0);
 }
 
+static long random_read(struct file *f, void *buf, size_t n) {
+    (void)f;
+    return fill_read(buf, n, 1);
+}
+
+static long blocking_read(struct file *f, void *buf, size_t n) {
+    int err = random_wait(f->flags & O_NONBLOCK);
+    return err ? err : fill_read(buf, n, 1);
+}
+
+static int random_poll(struct file *f) {
+    (void)f;
+    return POLLOUT | (random_seeded() ? POLLIN : 0);
+}
+
+static long random_write(struct file *f, const void *buf, size_t n) {
+    bool credit = f->data && curproc()->cred.euid == 0;
+    uint8_t chunk[256];
+    size_t done = 0;
+    while (done < n) {
+        size_t k = n - done < sizeof(chunk) ? n - done : sizeof(chunk);
+        if (copy_from_user(chunk, (const uint8_t *)buf + done, k) != 0) {
+            return done ? (long)done : -EFAULT;
+        }
+        random_add(chunk, k, credit ? (int)k * 8 : 0);
+        done += k;
+    }
+    memset(chunk, 0, sizeof(chunk));
+    return (long)done;
+}
+
 static long no_size(struct file *f) {
     (void)f;
     return 0;
@@ -130,6 +166,10 @@ static const struct file_ops zero_ops = {
     .read = zero_read, .write = sink_write, .size = no_size};
 static const struct file_ops full_ops = {
     .read = zero_read, .write = full_write, .size = no_size};
+static const struct file_ops random_ops = {
+    .read = blocking_read, .write = random_write, .poll = random_poll};
+static const struct file_ops urandom_ops = {
+    .read = random_read, .write = random_write, .poll = random_poll};
 
 static int simple(const struct file_ops *ops, int flags, struct file **out) {
     return (*out = file_new(ops, flags, nullptr)) ? 0 : -ENOMEM;
@@ -143,6 +183,12 @@ static int zero_open(int flags, struct file **out) {
 }
 static int full_open(int flags, struct file **out) {
     return simple(&full_ops, flags, out);
+}
+static int random_open(int flags, struct file **out) {
+    return (*out = file_new(&random_ops, flags, (void *)1)) ? 0 : -ENOMEM;
+}
+static int urandom_open(int flags, struct file **out) {
+    return simple(&urandom_ops, flags, out);
 }
 
 struct device {
@@ -161,6 +207,8 @@ static const struct device devices[] = {
     {"null", S_IFCHR | 0666, 0, DEV(1, 3), null_open},
     {"zero", S_IFCHR | 0666, 0, DEV(1, 5), zero_open},
     {"full", S_IFCHR | 0666, 0, DEV(1, 7), full_open},
+    {"random", S_IFCHR | 0666, 0, DEV(1, 8), random_open},
+    {"urandom", S_IFCHR | 0666, 0, DEV(1, 9), urandom_open},
 };
 
 #define NDEV (sizeof(devices) / sizeof(devices[0]))

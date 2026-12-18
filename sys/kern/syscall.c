@@ -13,6 +13,7 @@
 #include <memset.h>
 #include <printf.h>
 #include <proc.h>
+#include <random.h>
 #include <resource.h>
 #include <signal.h>
 #include <syscall.h>
@@ -1160,6 +1161,8 @@ long syscall_dispatch(long nr, long a0, long a1, long a2, long a3, long a4,
         return proc_setsid();
     case SYS_getsid:
         return proc_getsid((pid_t)a0);
+    case SYS_getrandom:
+        return sys_getrandom((void *)a0, (size_t)a1, a2);
     case SYS_getpgid:
         return proc_getpgid((pid_t)a0);
     case SYS_gettid:
