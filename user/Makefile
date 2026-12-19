@@ -32,7 +32,7 @@ LIB_OBJS := lib/crt0.o lib/ulib.o
 PROGS := cat id ls fs share
 LIBC_PROGS := hello thr uni tac pf num std when tick lim walk sel pat lk users pw wio conv msg fp mt sf sysi odd
 LIBC_PROGS += run rnd bsd
-LIBC_PROGS += sh init reboot
+LIBC_PROGS += sh init reboot getty login who logname
 SH_LINKS := test [ printf echo true false pwd cd read umask wait getopts type command fc hash jobs fg bg alias unalias ulimit
 PROG_LINKS := halt:reboot poweroff:reboot shutdown:reboot
 
@@ -92,13 +92,15 @@ $(TARGET): owners tools/mkcpio.py $(BINS) $(STATIC)
 	cp -r root/. $(ROOT)
 	for l in $(SH_LINKS); do ln -f $(ROOT)/bin/sh "$(ROOT)/bin/$$l"; done
 	for l in $(PROG_LINKS) $(PORT_LINKS); do ln -f $(ROOT)/bin/$${l#*:} $(ROOT)/bin/$${l%:*}; done
-	mkdir -p $(ROOT)/dev $(ROOT)/mnt $(ROOT)/run $(ROOT)/tmp
+	mkdir -p $(ROOT)/dev $(ROOT)/mnt $(ROOT)/run $(ROOT)/tmp $(ROOT)/root $(ROOT)/home/user $(ROOT)/var/empty
+	rm -rf $(ROOT)/var/run && ln -s ../run $(ROOT)/var/run
 	find $(ROOT) -type d -exec chmod 0755 {} +
 	find $(ROOT) -type f -exec chmod 0644 {} +
 	chmod 0755 $(BINS)
 	cp $(ROOT)/bin/id $(ROOT)/bin/rootid && chmod 4755 $(ROOT)/bin/rootid
 	chmod 0600 $(ROOT)/etc/shadow
 	chmod 1777 $(ROOT)/tmp
+	chmod 0700 $(ROOT)/root
 	python3 tools/mkcpio.py $(ROOT) owners $(TARGET)
 
 $(ROOTFS): $(TARGET)

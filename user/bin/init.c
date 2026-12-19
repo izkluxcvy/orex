@@ -10,6 +10,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <utmpx.h>
 
 static volatile sig_atomic_t going;
 static volatile sig_atomic_t reread;
@@ -177,6 +178,20 @@ static void spawn_tty(int i) {
     }
 }
 
+static void logged_out(pid_t pid) {
+    setutxent();
+    for (struct utmpx *u; (u = getutxent());) {
+        if (u->ut_type == USER_PROCESS && u->ut_pid == pid) {
+            struct utmpx dead = *u;
+            dead.ut_type = DEAD_PROCESS;
+            memset(dead.ut_user, 0, sizeof(dead.ut_user));
+            pututxline(&dead);
+            break;
+        }
+    }
+    endutxent();
+}
+
 static pid_t spawn_shell() {
     pid_t pid = fork_child();
     if (pid == 0) {
@@ -225,6 +240,10 @@ int main(int argc, char *argv[]) {
     sigprocmask(SIG_BLOCK, &held, &orig);
     fflush(stdout);
 
+    // Clear utmpx
+    close(
+        open("/var/run/utmpx", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644));
+
     run_script("/etc/rc");
 
     read_ttys();
@@ -262,6 +281,7 @@ int main(int argc, char *argv[]) {
             }
         }
         if (tty >= 0) {
+            logged_out(pid);
             if (ttys[tty].gone) {
                 ttys[tty].pid = 0;
             } else {

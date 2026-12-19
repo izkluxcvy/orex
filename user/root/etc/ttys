@@ -1,0 +1,2 @@
+console /bin/getty -a root console
+# ttyS0 /bin/getty ttyS0 vt100
