@@ -29,11 +29,12 @@ ROOTFS_SIZE = 32M
 ROOTFS_BLOCK = 1024
 
 LIB_OBJS := lib/crt0.o lib/ulib.o
-PROGS := init cat id ls fs share
+PROGS := cat id ls fs share
 LIBC_PROGS := hello thr uni tac pf num std when tick lim walk sel pat lk users pw wio conv msg fp mt sf sysi odd
-LIBC_PROGS += sh
 LIBC_PROGS += run rnd bsd
+LIBC_PROGS += sh init reboot
 SH_LINKS := test [ printf echo true false pwd cd read umask wait getopts type command fc hash jobs fg bg alias unalias ulimit
+PROG_LINKS := halt:reboot poweroff:reboot shutdown:reboot
 
 COMPAT := compat/libcompat.a
 COMPAT_OBJS := $(patsubst %.c,%.o,$(shell find compat/src -name '*.c'))
@@ -90,6 +91,7 @@ $(TARGET): owners tools/mkcpio.py $(BINS) $(STATIC)
 	mkdir -p $(ROOT)
 	cp -r root/. $(ROOT)
 	for l in $(SH_LINKS); do ln -f $(ROOT)/bin/sh "$(ROOT)/bin/$$l"; done
+	for l in $(PROG_LINKS) $(PORT_LINKS); do ln -f $(ROOT)/bin/$${l#*:} $(ROOT)/bin/$${l%:*}; done
 	mkdir -p $(ROOT)/dev $(ROOT)/mnt $(ROOT)/run $(ROOT)/tmp
 	find $(ROOT) -type d -exec chmod 0755 {} +
 	find $(ROOT) -type f -exec chmod 0644 {} +

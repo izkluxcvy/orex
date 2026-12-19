@@ -218,6 +218,7 @@ int vfs_rmdir(struct vnode *base, const char *path);
 int vfs_access(struct vnode *base, const char *path, int mask, int flags);
 int vfs_truncate(struct vnode *vn, int64_t size);
 int vfs_fsync(struct vnode *vn);
+void vfs_shutdown();
 struct vobj *vfs_vobj(struct vnode *vn);
 
 int vfs_chdir(struct vnode *dir);

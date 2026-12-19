@@ -14,6 +14,7 @@
 #include <printf.h>
 #include <proc.h>
 #include <random.h>
+#include <reboot.h>
 #include <resource.h>
 #include <signal.h>
 #include <syscall.h>
@@ -836,6 +837,51 @@ long sys_mount(const char *src, const char *target, const char *type,
                unsigned long flags, const void *data);
 long sys_umount2(const char *target, int flags);
 
+#define REBOOT_MAGIC1   0xfee1deadUL
+#define REBOOT_RESTART  0x01234567UL
+#define REBOOT_HALT     0xcdef0123UL
+#define REBOOT_POWEROFF 0x4321fedcUL
+#define REBOOT_CAD_ON   0x89abcdefUL
+#define REBOOT_CAD_OFF  0UL
+
+long sys_reboot(unsigned long magic, unsigned long magic2, unsigned long cmd) {
+    // Check root and magic
+    if (curproc()->cred.euid != 0) {
+        return -EPERM;
+    }
+    if (magic != REBOOT_MAGIC1 ||
+        (magic2 != 672274793 && magic2 != 85072278 && magic2 != 369367448 &&
+         magic2 != 537993216)) {
+        return -EINVAL;
+    }
+
+    // Handle command
+    switch (cmd) {
+    case REBOOT_CAD_ON:
+    case REBOOT_CAD_OFF:
+        return 0;
+    case REBOOT_RESTART:
+    case REBOOT_HALT:
+    case REBOOT_POWEROFF:
+        break;
+    default:
+        return -EINVAL;
+    }
+
+    // Sync, then restart, poweroff or halt
+    printf("\nreboot: syncing filesystems\n");
+    vfs_shutdown();
+    if (cmd == REBOOT_RESTART) {
+        printf("reboot: restarting\n");
+        machdep_reset();
+    }
+    if (cmd == REBOOT_POWEROFF) {
+        printf("reboot: powering off\n");
+        machdep_poweroff();
+    }
+    machdep_halt();
+}
+
 #define RUSAGE_SIZE 144
 
 static long sys_wait4(long pid, int *ustatus, long options, void *urusage) {
@@ -1046,6 +1092,9 @@ long syscall_dispatch(long nr, long a0, long a1, long a2, long a3, long a4,
                          (unsigned long)a3, (const void *)a4);
     case SYS_umount2:
         return sys_umount2((const char *)a0, (int)a1);
+    case SYS_reboot:
+        return sys_reboot((unsigned long)a0, (unsigned long)a1,
+                          (unsigned long)a2);
     case SYS_sync:
         return blk_sync(), 0;
     case SYS_umask:

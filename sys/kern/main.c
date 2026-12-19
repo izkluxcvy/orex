@@ -24,6 +24,7 @@
 #include <vfs.h>
 #include <virtio.h>
 
+#include "acpi.h"
 #include "pmap.h"
 
 static int strcmp_k(const char *a, const char *b) {
@@ -44,6 +45,7 @@ void kern_main(struct boot_info *boot_info) {
     random_init();
     machdep_init_late();
     time_init();
+    acpi_init(bi.acpi_rsdp);
     pci_init();
     virtio_blk_init();
     virtio_rng_init();

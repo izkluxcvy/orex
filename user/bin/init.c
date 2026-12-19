@@ -1,115 +1,278 @@
-#include "../lib/ulib.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <pwd.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/reboot.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
 
-#define ARGS_MAX 32
+static volatile sig_atomic_t going;
+static volatile sig_atomic_t reread;
 
-static char line[256];
-
-static int split(char *s, char **argv) {
-    int argc = 0;
-    while (argc < ARGS_MAX - 1) {
-        while (*s == ' ' || *s == '\n') {
-            *s++ = '\0';
-        }
-        if (!*s) {
-            break;
-        }
-        argv[argc++] = s;
-        while (*s && *s != ' ' && *s != '\n') {
-            s++;
-        }
+static void on_signal(int sig) {
+    if (sig == SIGHUP) {
+        reread = 1;
+    } else if (sig != SIGCHLD) {
+        going = sig == SIGUSR1 ? 1 : sig == SIGUSR2 ? 2 : 3;
     }
-    argv[argc] = nullptr;
-    return argc;
 }
 
-static void run(char **argv) {
-    char path[64] = "/bin/";
-    char *envp[] = {"PATH=/bin", nullptr};
-    int pid = fork();
-    if (pid == 0) {
-        setpgid(0, 0);
-        tcsetpgrp(0, getpid());
-        signal(SIGINT, SIG_DFL);
-        signal(22, SIG_DFL);
+static sigset_t orig;
 
-        // redirect
-        for (int i = 0; argv[i]; i++) {
-            if ((strcmp(argv[i], ">") == 0 || strcmp(argv[i], ">>") == 0) &&
-                argv[i + 1]) {
-                int flags =
-                    O_WRONLY | O_CREAT | (argv[i][1] ? O_APPEND : O_TRUNC);
-                int fd = open(argv[i + 1], flags, 0666);
-                if (fd < 0) {
-                    puts(argv[i + 1]);
-                    puts(": cannot open\n");
-                    _exit(1);
-                }
-                dup2(fd, 1);
-                close(fd);
-                argv[i] = nullptr;
-                break;
-            }
-        }
-        if (strcmp(argv[0], "as") == 0 && argv[1] && argv[2]) {
-            int id = (int)strtol(argv[1], nullptr, 10);
-            setgroups(0, nullptr);
-            setgid(id);
-            setuid(id);
-            argv += 2;
-        }
-        if (strchr(argv[0], '/')) {
-            execve(argv[0], argv, envp);
-        } else if (strlen(argv[0]) < sizeof(path) - 5) {
-            memcpy(path + 5, argv[0], strlen(argv[0]) + 1);
-            execve(path, argv, envp);
-        }
-        puts(argv[0]);
-        puts(": not found\n");
+static pid_t fork_child() {
+    pid_t pid = fork();
+    if (pid == 0) {
+        struct sigaction dfl = {.sa_handler = SIG_DFL};
+        sigaction(SIGTERM, &dfl, nullptr);
+        sigaction(SIGUSR1, &dfl, nullptr);
+        sigaction(SIGUSR2, &dfl, nullptr);
+        sigaction(SIGCHLD, &dfl, nullptr);
+        sigaction(SIGHUP, &dfl, nullptr);
+        sigprocmask(SIG_SETMASK, &orig, nullptr);
+    }
+    return pid;
+}
+
+static void run_script(const char *path) {
+    if (access(path, R_OK) != 0) {
+        return;
+    }
+    pid_t pid = fork_child();
+    if (pid == 0) {
+        execl("/bin/sh", "sh", path, (char *)nullptr);
         _exit(127);
     }
-    setpgid(pid, pid);
-    tcsetpgrp(0, pid);
-    int status;
-    while (1) {
-        waitpid(pid, &status, 2);
-        tcsetpgrp(0, getpgrp());
-        if ((status & 0xff) != 0x7f) {
-            break;
-        }
-        puts("(stopped; Enter lets it go on)\n");
-        read(0, line, sizeof(line));
-        tcsetpgrp(0, pid);
-        kill(-pid, 18);
-    }
-    if (!WIFEXITED(status)) {
-        puts("(signal ");
-        putnum(WTERMSIG(status));
-        puts(")\n");
-    } else if (WEXITSTATUS(status)) {
-        puts("(exit ");
-        putnum(WEXITSTATUS(status));
-        puts(")\n");
+    int st;
+    while (pid > 0 && waitpid(pid, &st, 0) < 0 && errno == EINTR) {
     }
 }
 
-int main() {
-    char *argv[ARGS_MAX];
-    signal(SIGINT, SIG_IGN);
-    signal(22, SIG_IGN);
-    ioctl(0, 0x540e, nullptr);
-    while (1) {
-        puts("$ ");
-        long n = read(0, line, sizeof(line) - 1);
-        if (n < 0) {
+static int reap_all(int ms) {
+    for (int t = 0; t <= ms; t += 50) {
+        while (waitpid(-1, nullptr, WNOHANG) > 0) {
+        }
+        if (waitpid(-1, nullptr, WNOHANG) < 0 && errno == ECHILD) {
+            return 0;
+        }
+        nanosleep(&(struct timespec){0, 50 * 1000000L}, nullptr);
+    }
+    return -1;
+}
+
+[[noreturn]] static void go_down(int how) {
+    printf("\ninit: system is going down for %s\n", how == 1   ? "halt"
+                                                    : how == 2 ? "poweroff"
+                                                               : "reboot");
+    fflush(stdout);
+
+    // rc.shutdown
+    run_script("/etc/rc.shutdown");
+
+    // TERM to all, then kill to those left
+    kill(-1, SIGTERM);
+    kill(-1, SIGCONT);
+    if (reap_all(5000) != 0) {
+        puts("init: some did not end; killing them");
+        kill(-1, SIGKILL);
+        reap_all(2000);
+    }
+
+    // Sync and reboot
+    sync();
+    reboot(how == 1 ? RB_HALT_SYSTEM : how == 2 ? RB_POWER_OFF : RB_AUTOBOOT);
+    perror("init: reboot");
+    for (;;) {
+        pause();
+    }
+}
+
+#define TTYS_MAX 8
+
+static struct {
+    char *argv[8];
+    pid_t pid;
+    time_t started;
+    bool gone;
+} ttys[TTYS_MAX];
+static int nttys;
+
+static bool same(char **a, char **b) {
+    for (; *a && *b; a++, b++) {
+        if (strcmp(*a, *b)) {
+            return false;
+        }
+    }
+    return !*a && !*b;
+}
+
+static void read_ttys() {
+    // Open /etc/ttys
+    FILE *f = fopen("/etc/ttys", "r");
+    if (!f) {
+        return;
+    }
+
+    // Make all gone
+    for (int i = 0; i < nttys; i++) {
+        ttys[i].gone = true;
+    }
+
+    // Read lines
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        char *p = line + strspn(line, " \t");
+        if (*p == '#' || *p == '\n' || !*p) {
             continue;
         }
-        if (n == 0) {
-            puts("(end of input)\n");
+        strtok(p, " \t\n");
+        char *argv[8] = {0};
+        int n = 0;
+        for (char *w; n < 7 && (w = strtok(nullptr, " \t\n"));) {
+            argv[n++] = w;
+        }
+
+        // Keep known ttys
+        int known = -1;
+        for (int i = 0; i < nttys; i++) {
+            known = same(ttys[i].argv, argv) ? i : known;
+        }
+        if (known >= 0) {
+            ttys[known].gone = false;
+            if (!ttys[known].pid) {
+                ttys[known].pid = -1;
+            }
             continue;
         }
-        line[n] = '\0';
-        if (split(line, argv)) {
-            run(argv);
+
+        // Add new tty
+        if (!n || nttys == TTYS_MAX) {
+            continue;
         }
+        for (int i = 0; i < n; i++) {
+            ttys[nttys].argv[i] = strdup(argv[i]);
+        }
+        ttys[nttys].pid = -1;
+        nttys++;
+    }
+    fclose(f);
+}
+
+static void spawn_tty(int i) {
+    time_t now = time(nullptr);
+    bool slow = ttys[i].started && now - ttys[i].started < 2;
+    ttys[i].started = now;
+    ttys[i].pid = fork_child();
+    if (ttys[i].pid == 0) {
+        if (slow) {
+            sleep(5);
+        }
+        execv(ttys[i].argv[0], ttys[i].argv);
+        perror("ttys[i].argv[0]");
+        _exit(127);
+    }
+}
+
+static pid_t spawn_shell() {
+    pid_t pid = fork_child();
+    if (pid == 0) {
+        // Start session
+        setsid();
+        int fd = open("/dev/console", O_RDWR);
+        if (fd >= 0) {
+            dup2(fd, STDIN_FILENO);
+            dup2(fd, STDOUT_FILENO);
+            dup2(fd, STDERR_FILENO);
+            if (fd > STDERR_FILENO) {
+                close(fd);
+            }
+        }
+
+        // Set environment
+        char *argv[] = {"sh", nullptr};
+        setenv("TERM", "orex", 0);
+        struct passwd *pw = getpwuid(getuid());
+        if (pw) {
+            setenv("HOME", pw->pw_dir, 0);
+            setenv("USER", pw->pw_name, 0);
+            setenv("LOGNAME", pw->pw_name, 0);
+            setenv("SHELL", pw->pw_shell, 0);
+        }
+
+        // Run sh
+        execve("/bin/sh", argv, environ);
+        perror("init: /bin/sh");
+        _exit(127);
+    }
+    return pid;
+}
+
+int main(int argc, char *argv[]) {
+    (void)argc, (void)argv;
+    printf("init: pid %d\n", getpid());
+    struct sigaction sa = {.sa_handler = on_signal};
+    sigset_t held;
+    sigemptyset(&held);
+    int sigs[] = {SIGTERM, SIGUSR1, SIGUSR2, SIGCHLD, SIGHUP};
+    for (int i = 0; i < 5; i++) {
+        sigaction(sigs[i], &sa, nullptr);
+        sigaddset(&held, sigs[i]);
+    }
+    sigprocmask(SIG_BLOCK, &held, &orig);
+    fflush(stdout);
+
+    run_script("/etc/rc");
+
+    read_ttys();
+    pid_t shell = nttys ? 0 : spawn_shell();
+    for (int i = 0; i < nttys; i++) {
+        spawn_tty(i);
+    }
+    sigset_t waiting = orig;
+    for (int i = 0; i < 5; i++) {
+        sigdelset(&waiting, sigs[i]);
+    }
+    for (;;) {
+        if (going) {
+            go_down(going);
+        }
+        if (reread) {
+            reread = 0;
+            read_ttys();
+            for (int i = 0; i < nttys; i++) {
+                if (ttys[i].pid == -1) {
+                    spawn_tty(i);
+                }
+            }
+        }
+        int status;
+        pid_t pid = waitpid(-1, &status, WNOHANG);
+        if (pid <= 0) {
+            sigsuspend(&waiting);
+            continue;
+        }
+        int tty = -1;
+        for (int i = 0; i < nttys; i++) {
+            if (ttys[i].pid == pid) {
+                tty = i;
+            }
+        }
+        if (tty >= 0) {
+            if (ttys[tty].gone) {
+                ttys[tty].pid = 0;
+            } else {
+                spawn_tty(tty);
+            }
+        } else if (shell && pid == shell) {
+            puts("init: shell exited, restarting");
+            shell = spawn_shell();
+        } else {
+            printf("init: reaped orphan pid %d\n", pid);
+        }
+        fflush(stdout);
     }
 }

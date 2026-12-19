@@ -620,6 +620,17 @@ int vfs_umount(const char *path) {
     return 0;
 }
 
+void vfs_shutdown() {
+    blk_sync();
+    for (struct mount *m = root_mount; m;
+         m = m == root_mount ? mount_list : m->next) {
+        if (m->fs->ops->shutdown) {
+            m->fs->ops->shutdown(m->fs);
+        }
+    }
+    blk_sync();
+}
+
 static long fsize_room(uint64_t off, size_t n) {
     uint64_t lim = rlimit_cur(RLIMIT_FSIZE);
     if (lim == RLIM_INFINITY || off + n <= lim) {
