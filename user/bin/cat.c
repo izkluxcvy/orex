@@ -1,31 +1,68 @@
-#include "../lib/ulib.h"
+#include <err.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
 
-static char buf[4096];
+static int copy(int fd, const char *name) {
+    // Read buffer
+    char buf[65536];
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof(buf))) != 0) {
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            warn("%s", name);
+            return 1;
+        }
 
-static int copy(int fd) {
-    long n;
-    while ((n = read(fd, buf, sizeof(buf))) > 0) {
-        write(1, buf, (size_t)n);
+        // Write buffer
+        for (ssize_t done = 0; done < n;) {
+            ssize_t w = write(STDOUT_FILENO, buf + done, (size_t)(n - done));
+            if (w < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                err(1, "stdout");
+            }
+            done += w;
+        }
     }
-    return n < 0;
+    return 0;
 }
 
-int main(int argc, char **argv) {
-    int bad = 0;
-    if (argc < 2) {
-        return copy(0);
+int main(int argc, char *argv[]) {
+    // Parse arguments
+    int c;
+    while ((c = getopt(argc, argv, "u")) != -1) {
+        if (c != 'u') {
+            fputs("usage: cat [-u] [file...]\n", stderr);
+            return 1;
+        }
     }
-    for (int i = 1; i < argc; i++) {
-        int fd = open(argv[i], O_RDONLY);
-        if (fd < 0) {
-            puts("cat: cannnot open ");
-            puts(argv[i]);
-            puts("\n");
-            bad = 1;
+
+    // If no files, copy stdin
+    if (optind == argc) {
+        return copy(STDIN_FILENO, "stdin");
+    }
+
+    // Copy each file
+    int status = 0;
+    for (int i = optind; i < argc; i++) {
+        if (!strcmp(argv[i], "-")) {
+            status |= copy(STDIN_FILENO, "stdin");
             continue;
         }
-        bad |= copy(fd);
+        int fd = open(argv[i], O_RDONLY);
+        if (fd < 0) {
+            warn("%s", argv[i]);
+            status = 1;
+            continue;
+        }
+        status |= copy(fd, argv[i]);
         close(fd);
     }
-    return bad;
+    return status;
 }

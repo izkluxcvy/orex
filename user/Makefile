@@ -29,13 +29,14 @@ ROOTFS_SIZE = 32M
 ROOTFS_BLOCK = 1024
 
 LIB_OBJS := lib/crt0.o lib/ulib.o
-PROGS := cat id ls fs share
+PROGS := ls fs share
 LIBC_PROGS := hello thr uni tac pf num std when tick lim walk sel pat lk users pw wio conv msg fp mt sf sysi odd
 LIBC_PROGS += run rnd bsd
-LIBC_PROGS += sh init reboot getty login who logname passwd su newgrp runas
+LIBC_PROGS += sh init reboot getty login who logname passwd su newgrp runas cat id tee mkdir rmdir sync \
+			  link mkfifo ln readlink basename dirname pathchk touch
 SETUID_BINS := newgrp passwd su
 SH_LINKS := test [ printf echo true false pwd cd read umask wait getopts type command fc hash jobs fg bg alias unalias ulimit
-PROG_LINKS := halt:reboot poweroff:reboot shutdown:reboot
+PROG_LINKS := halt:reboot poweroff:reboot shutdown:reboot unlink:link realpath:readlink
 
 COMPAT := compat/libcompat.a
 COMPAT_OBJS := $(patsubst %.c,%.o,$(shell find compat/src -name '*.c'))
