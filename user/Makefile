@@ -32,7 +32,8 @@ LIB_OBJS := lib/crt0.o lib/ulib.o
 PROGS := cat id ls fs share
 LIBC_PROGS := hello thr uni tac pf num std when tick lim walk sel pat lk users pw wio conv msg fp mt sf sysi odd
 LIBC_PROGS += run rnd bsd
-LIBC_PROGS += sh init reboot getty login who logname
+LIBC_PROGS += sh init reboot getty login who logname passwd su newgrp runas
+SETUID_BINS := newgrp passwd su
 SH_LINKS := test [ printf echo true false pwd cd read umask wait getopts type command fc hash jobs fg bg alias unalias ulimit
 PROG_LINKS := halt:reboot poweroff:reboot shutdown:reboot
 
@@ -97,7 +98,7 @@ $(TARGET): owners tools/mkcpio.py $(BINS) $(STATIC)
 	find $(ROOT) -type d -exec chmod 0755 {} +
 	find $(ROOT) -type f -exec chmod 0644 {} +
 	chmod 0755 $(BINS)
-	cp $(ROOT)/bin/id $(ROOT)/bin/rootid && chmod 4755 $(ROOT)/bin/rootid
+	cd $(ROOT)/bin && chmod 4755 $(SETUID_BINS)
 	chmod 0600 $(ROOT)/etc/shadow
 	chmod 1777 $(ROOT)/tmp
 	chmod 0700 $(ROOT)/root

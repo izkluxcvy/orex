@@ -174,7 +174,7 @@ int lckpwdf() {
     if (lock_fd >= 0) {
         return 0;
     }
-    int fd = open(LOCK, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    int fd = open(LOCK, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
     if (fd < 0) {
         return errno == EROFS ? 0 : -1;
     }
