@@ -1,0 +1,3 @@
+seed=/var/db/entropy
+[ -r $seed ] && cat $seed > /dev/random
+(umask 077; mkdir -p /var/db && head -c 512 /dev/urandom > $seed) 2>/dev/null
