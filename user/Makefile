@@ -34,7 +34,8 @@ LIBC_PROGS := hello thr uni tac pf num std when tick lim walk sel pat lk users p
 LIBC_PROGS += run rnd bsd
 LIBC_PROGS += sh init reboot getty login who logname passwd su newgrp runas cat id tee mkdir rmdir sync \
 			  link mkfifo ln readlink basename dirname pathchk touch ls cp mv rm chmod chown du df \
-			  wc head tail cut paste fold expand nl tr uniq comm join tsort cmp csplit expr
+			  wc head tail cut paste fold expand nl tr uniq comm join tsort cmp csplit expr \
+			  od strings sum cksum asa uuencode uudecode
 SETUID_BINS := newgrp passwd su
 SH_LINKS := test [ printf echo true false pwd cd read umask wait getopts type command fc hash jobs fg bg alias unalias ulimit
 PROG_LINKS := halt:reboot poweroff:reboot shutdown:reboot unlink:link realpath:readlink \
