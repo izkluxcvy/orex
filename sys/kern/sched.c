@@ -8,6 +8,7 @@
 #include <spinlock.h>
 #include <thread.h>
 
+#include "cpufunc.h"
 #include "irq.h"
 #include "pmap.h"
 #include "switch.h"
@@ -232,8 +233,7 @@ static void *idle_loop(void *arg) {
 
     while (1) {
         thread_reap();
-        // arch depends
-        __asm__ __volatile__("sti\n\thlt");
+        cpu_idle();
     }
 }
 

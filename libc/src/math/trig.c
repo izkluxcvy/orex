@@ -29,9 +29,9 @@ static int bit(const uint64_t r[5], int q) {
 }
 
 int __rem_pio2l(long double x, long double *hi, long double *lo) {
-    union ldshape u = {x};
-    int e = (u.i.se & 0x7fff) - 16383;
-    uint64_t m = u.i.m;
+    int e;
+    uint64_t m = __ld_mant(x, &e);
+    bool xneg = signbit(x);
     int i0 = e - 64 > 1 ? e - 64 : 1;
 
     uint64_t w[4], r[5] = {0};
@@ -70,7 +70,7 @@ int __rem_pio2l(long double x, long double *hi, long double *lo) {
     }
     if (t < 0) {
         *hi = *lo = 0;
-        return (u.i.se & 0x8000 ? -n : n) & 3;
+        return (xneg ? -n : n) & 3;
     }
 
     uint64_t fh = field(r, t), fl = field(r, t - 64);
@@ -87,13 +87,13 @@ int __rem_pio2l(long double x, long double *hi, long double *lo) {
     }
     long double h = scalbnl((long double)(uint64_t)(top >> 64), sc + 64);
     long double l = scalbnl((long double)(uint64_t)top, sc);
-    if (neg != !!(u.i.se & 0x8000)) {
+    if (neg != xneg) {
         h = -h;
         l = -l;
     }
     *hi = h;
     *lo = l;
-    return (u.i.se & 0x8000 ? -n : n) & 3;
+    return (xneg ? -n : n) & 3;
 }
 
 static const long double sc[] = {
@@ -225,8 +225,8 @@ float cosf(float x) { return __tof(cosl(x)); }
 double tan(double x) { return __tod(tanl(x)); }
 float tanf(float x) { return __tof(tanl(x)); }
 
-long double atanl(long double x) { return __x87_fpatan(x, 1.0L); }
-long double atan2l(long double y, long double x) { return __x87_fpatan(y, x); }
+long double atanl(long double x) { return __ld_atan2(x, 1.0L); }
+long double atan2l(long double y, long double x) { return __ld_atan2(y, x); }
 
 long double asinl(long double x) {
     if (isnan(x)) {
@@ -235,7 +235,7 @@ long double asinl(long double x) {
     if (fabsl(x) > 1) {
         return __edoml((x - x) / (x - x));
     }
-    return __x87_fpatan(x, sqrtl((1 - x) * (1 + x)));
+    return __ld_atan2(x, sqrtl((1 - x) * (1 + x)));
 }
 
 long double acosl(long double x) {
@@ -245,7 +245,7 @@ long double acosl(long double x) {
     if (fabsl(x) > 1) {
         return __edoml((x - x) / (x - x));
     }
-    return __x87_fpatan(sqrtl((1 - x) * (1 + x)), x);
+    return __ld_atan2(sqrtl((1 - x) * (1 + x)), x);
 }
 
 double atan(double x) { return __tod(atanl(x)); }

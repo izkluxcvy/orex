@@ -220,9 +220,12 @@ static int may_grow() {
 
 static int write_out(struct buf *b) {
     uint32_t per = (uint32_t)(b->size / SECTOR_SIZE);
-    int      err = b->dev->write(b->dev, b->block * per, per, b->data);
-    if (!err) {
-        b->dirty = 0;
+
+    // Clear first: a bwrite() during the write must stay marked
+    b->dirty = 0;
+    int err  = b->dev->write(b->dev, b->block * per, per, b->data);
+    if (err) {
+        b->dirty = 1;
     }
     return err;
 }

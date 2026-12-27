@@ -4,11 +4,12 @@
 #include <panic.h>
 #include <printf.h>
 
+#include "cpufunc.h"
 #include "irq.h"
 
 [[noreturn]] static void hang() {
     while (1) {
-        __asm__ __volatile__("cli\n\thlt");
+        cpu_halt();
     }
 }
 

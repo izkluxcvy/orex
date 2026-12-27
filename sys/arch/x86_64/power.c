@@ -1,10 +1,10 @@
 #include <stdint.h>
 
+#include <acpi.h>
 #include <cpu.h>
 #include <memcpy.h>
 #include <printf.h>
 
-#include "acpi.h"
 #include "apic.h"
 #include "io.h"
 #include "irq.h"

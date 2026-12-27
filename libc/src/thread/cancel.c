@@ -6,34 +6,6 @@
 
 #include <pthread_impl.h>
 
-long __syscall_cp_asm(volatile int *cancel, long n, long a, long b, long c,
-                      long d, long e, long f);
-extern const char __cp_begin[], __cp_end[], __cp_cancel[];
-
-__asm__(".text\n"
-        ".global __syscall_cp_asm\n"
-        ".type __syscall_cp_asm,@function\n"
-        "__syscall_cp_asm:\n"
-        ".global __cp_begin\n"
-        "__cp_begin:\n"
-        "  mov eax, [rdi]\n"
-        "  test eax, eax\n"
-        "  jnz __cp_cancel\n"
-        "  mov rax, rsi\n"
-        "  mov rdi, rdx\n"
-        "  mov rsi, rcx\n"
-        "  mov rdx, r8\n"
-        "  mov r10, r9\n"
-        "  mov r8, [rsp + 8]\n"
-        "  mov r9, [rsp + 16]\n"
-        "  syscall\n"
-        ".global __cp_end\n"
-        "__cp_end:\n"
-        "  ret\n"
-        ".global __cp_cancel\n"
-        "__cp_cancel:\n"
-        "  jmp __cancel\n");
-
 long __cancel() {
     struct pthread *self = __pthread_self();
     if (!self->cancel_disable) {
@@ -61,7 +33,7 @@ static void cancel_handler(int sig, siginfo_t *si, void *ctx) {
     (void)sig, (void)si;
     struct pthread *self = __pthread_self();
     ucontext_t *uc = ctx;
-    uintptr_t pc = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
+    uintptr_t pc = (uintptr_t)UC_PC(uc);
     if (!self->cancel || self->cancel_disable) {
         return;
     }
@@ -71,7 +43,7 @@ static void cancel_handler(int sig, siginfo_t *si, void *ctx) {
         __cancel();
     }
     if (pc >= (uintptr_t)__cp_begin && pc < (uintptr_t)__cp_end) {
-        uc->uc_mcontext.gregs[REG_RIP] = (long long)(uintptr_t)__cp_cancel;
+        UC_PC(uc) = (uintptr_t)__cp_cancel;
     }
 }
 

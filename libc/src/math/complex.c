@@ -205,7 +205,7 @@ static void hull(long double x, long double y, int acos_, long double *re,
             q = y *
                 sqrtl(((a + x) / (r + x + 1) + (a + x) / (s + (x - 1))) / 2);
         }
-        *re = acos_ ? __x87_fpatan(q, x) : __x87_fpatan(x, q);
+        *re = acos_ ? __ld_atan2(q, x) : __ld_atan2(x, q);
     }
     if (a <= 1.5L) {
         long double am1 = x < 1 ? (y2 / (r + (x + 1)) + y2 / (s + (1 - x))) / 2
@@ -323,7 +323,7 @@ LC catanhl(LC z) {
     } else {
         long double d = (1 - ax) * (1 - ax) + ay * ay;
         re = log1pl(4 * ax / d) / 4;
-        im = __x87_fpatan(2 * ay, (1 - ax) * (1 + ax) - ay * ay) / 2;
+        im = __ld_atan2(2 * ay, (1 - ax) * (1 + ax) - ay * ay) / 2;
     }
     return MK(copysignl(re, x), copysignl(im, y));
 }

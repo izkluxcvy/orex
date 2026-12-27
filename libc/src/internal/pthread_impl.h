@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <time.h>
 
+#include <arch.h>
 #include <syscall.h>
 #include <tcb.h>
 
@@ -50,9 +51,7 @@ struct pthread {
 };
 
 static inline struct pthread *__pthread_self() {
-    struct pthread *self;
-    __asm__("mov %0, fs:0" : "=r"(self));
-    return self;
+    return SELF_FROM_TP(__get_tp());
 }
 
 struct __libc_threads {
@@ -126,6 +125,16 @@ void __unlock_p(volatile int *l, int shared);
 #define FUTEX_TID_MASK   0x3fffffffu
 
 void __pthread_robust_init(struct pthread *self);
+
+// Machine-dependent: arch/$(ARCH)/src
+int __clone(int (*fn)(void *), void *stack, int flags, void *arg, int *ptid,
+            void *tls, int *ctid);
+[[noreturn]] void __unmap_self(void *base, size_t size);
+long __syscall_cp_asm(volatile int *cancel, long n, long a, long b, long c,
+                      long d, long e, long f);
+extern const char __cp_begin[], __cp_end[], __cp_cancel[];
+
+long __cancel();
 
 void __pthread_tsd_run_dtors(struct pthread *self);
 void __pthread_robust_release(struct pthread *self);

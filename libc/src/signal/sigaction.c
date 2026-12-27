@@ -5,17 +5,14 @@
 
 #define SA_RESTORER 0x04000000
 
+void __restore_rt(); // arch/$(ARCH)/src/restore.c
+
 struct k_sigaction {
     void (*handler)(int);
     unsigned long flags;
     void (*restorer)(void);
     unsigned long mask;
 };
-
-__attribute__((naked)) static void restore_rt(void) {
-    __asm__ __volatile__("mov eax, 15\n\t"
-                         "syscall");
-}
 
 int __sigaction_internal(int sig, const struct sigaction *__restrict act,
                          struct sigaction *__restrict old);
@@ -35,7 +32,7 @@ int __sigaction_internal(int sig, const struct sigaction *__restrict act,
     if (act) {
         k = (struct k_sigaction){.handler = act->sa_handler,
                                  .flags = (unsigned)act->sa_flags | SA_RESTORER,
-                                 .restorer = restore_rt,
+                                 .restorer = __restore_rt,
                                  .mask = act->sa_mask.__bits[0]};
     }
     long r = __syscall4(SYS_rt_sigaction, sig, act ? (long)&k : 0,

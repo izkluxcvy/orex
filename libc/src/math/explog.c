@@ -1,3 +1,4 @@
+#include <fenv.h>
 #include <float.h>
 #include <math.h>
 #include <stdint.h>
@@ -20,10 +21,10 @@ long double expl(long double x) {
     if (x < -11400.0L) {
         return __erangel(__uflowl(0));
     }
-    long double n = __x87_frndint(x * LOG2E);
+    long double n = __ld_rint(x * LOG2E);
     long double r = n == 0 ? x : (x - n * L2H) - n * L2L;
-    long double e = __x87_f2xm1(r * LOG2E) + 1;
-    return __x87_fscale(e, n);
+    long double e = __ld_exp2m1(r * LOG2E) + 1;
+    return __ld_scale(e, n);
 }
 
 long double exp2l(long double x) {
@@ -36,8 +37,8 @@ long double exp2l(long double x) {
     if (x <= -16384) {
         return __erangel(__uflowl(0));
     }
-    long double n = __x87_frndint(x);
-    return __x87_fscale(__x87_f2xm1(x - n) + 1, n);
+    long double n = __ld_rint(x);
+    return __ld_scale(__ld_exp2m1(x - n) + 1, n);
 }
 
 long double expm1l(long double x) {
@@ -45,7 +46,7 @@ long double expm1l(long double x) {
         return x == -INFINITY ? -1 : x + x;
     }
     if (fabsl(x) <= 0.6931L) {
-        return __x87_f2xm1(x * LOG2E);
+        return __ld_exp2m1(x * LOG2E);
     }
     if (x < -46) {
         return -1.0L + LDBL_MIN;
@@ -70,9 +71,9 @@ static long double logbase(long double x, long double k) {
         return x;
     }
     if (x > 0.71L && x < 1.29L) {
-        return __x87_fyl2xp1(k, x - 1);
+        return __ld_ylog2p1(k, x - 1);
     }
-    return __x87_fyl2x(k, x);
+    return __ld_ylog2(k, x);
 }
 
 long double logl(long double x) { return logbase(x, LN2); }
@@ -93,9 +94,9 @@ long double log1pl(long double x) {
         return x;
     }
     if (fabsl(x) < 0.29L) {
-        return __x87_fyl2xp1(LN2, x);
+        return __ld_ylog2p1(LN2, x);
     }
-    return __x87_fyl2x(LN2, 1 + x);
+    return __ld_ylog2(LN2, 1 + x);
 }
 
 static int yclass(long double y) {
@@ -109,9 +110,10 @@ static int yclass(long double y) {
 }
 
 static long double ipow(long double x, uint64_t n, int *exact) {
-    uint16_t sw0, sw1;
-    __asm__ __volatile__("fnstsw %0" : "=a"(sw0));
-    __asm__ __volatile__("fnclex" : "+t"(x));
+    fexcept_t saved;
+    fegetexceptflag(&saved, FE_ALL_EXCEPT);
+    feclearexcept(FE_ALL_EXCEPT);
+
     long double r = 1;
     while (n) {
         if (n & 1) {
@@ -122,23 +124,20 @@ static long double ipow(long double x, uint64_t n, int *exact) {
             x *= x;
         }
     }
-    __asm__ __volatile__("fnstsw %0" : "=a"(sw1) : "t"(r));
-    *exact = !(sw1 & 0x3d);
-    struct {
-        uint16_t cw, r0, sw, r1;
-        uint32_t rest[5];
-    } env;
-    __asm__ __volatile__("fnstenv %0" : "=m"(env));
-    env.sw =
-        (uint16_t)((env.sw & ~0x3f) | (sw0 & 0x3f) | (*exact ? 0 : sw1 & 0x3f));
-    __asm__ __volatile__("fldenv %0" ::"m"(env));
+
+    int raised = fetestexcept(FE_ALL_EXCEPT);
+    *exact = !raised;
+    fesetexceptflag(&saved, FE_ALL_EXCEPT);
+    if (raised) {
+        feraiseexcept(raised);
+    }
     return r;
 }
 
 long double __exp2_hl(long double hi, long double lo) {
-    long double n = __x87_frndint(hi + lo);
+    long double n = __ld_rint(hi + lo);
     long double f = (hi - n) + lo;
-    return __x87_fscale(__x87_f2xm1(f) + 1, n);
+    return __ld_scale(__ld_exp2m1(f) + 1, n);
 }
 
 void __log2_hl(long double x, long double *hi, long double *lo) {

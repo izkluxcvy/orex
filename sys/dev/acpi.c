@@ -1,8 +1,8 @@
 #include <stdint.h>
 
+#include <acpi.h>
 #include <memcpy.h>
 
-#include "acpi.h"
 #include "pmap.h"
 
 struct rsdp {

@@ -71,16 +71,9 @@ static int msb(struct wide a) {
 }
 
 static uint64_t split(long double x, int *e) {
-    union ldshape u = {x};
-    int b = u.i.se & 0x7fff;
-    *e = (b ? b : 1) - 16383 - 63;
-    return u.i.m;
-}
-
-static int round_mode(void) {
-    uint16_t cw;
-    __asm__ __volatile__("fnstcw %0" : "=m"(cw));
-    return (cw >> 10) & 3;
+    uint64_t m = __ld_mant(x, e);
+    *e -= 63;
+    return m;
 }
 
 static long double core(long double x, long double y, long double z, int ld) {
@@ -126,7 +119,7 @@ static long double core(long double x, long double y, long double z, int ld) {
         neg = sz;
     }
     if (!r.hi && !r.lo) {
-        return round_mode() == 1 ? -0.0L : 0.0L;
+        return __ld_mode() == RD ? -0.0L : 0.0L;
     }
 
     int t = msb(r);
@@ -155,14 +148,14 @@ static long double core(long double x, long double y, long double z, int ld) {
     struct wide rest = wsub(r, shl(kept, sh));
     struct wide half = shl((struct wide){0, 1}, sh - 1);
     int c = wcmp(rest, half);
-    int mode = round_mode(), up;
+    int mode = __ld_mode(), up;
     int inexact = rest.hi || rest.lo;
-    if (mode == 0) {
+    if (mode == RN) {
         up = c > 0 || (c == 0 && (kept.lo & 1));
-    } else if (mode == 3) {
+    } else if (mode == RZ) {
         up = 0;
     } else {
-        up = inexact && ((mode == 2) != neg);
+        up = inexact && ((mode == RU) != neg);
     }
     u128 k = kept.lo + up;
     long double v = k >> 64 ? 0x1p64L : (long double)(uint64_t)k;

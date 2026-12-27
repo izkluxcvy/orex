@@ -9,9 +9,3 @@ void *memset(void *dst, int c, size_t n) {
     __asm__ __volatile__("rep stosb" : "+D"(d), "+c"(r) : "a"(v) : "memory");
     return dst;
 }
-
-void *memset_explicit(void *dst, int c, size_t n) {
-    memset(dst, c, n);
-    __asm__ __volatile__("" : : "r"(dst) : "memory");
-    return dst;
-}

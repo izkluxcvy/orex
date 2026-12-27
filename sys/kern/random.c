@@ -4,6 +4,7 @@
 #include <crypto.h>
 #include <errno.h>
 #include <ktime.h>
+#include <machdep.h>
 #include <memcpy.h>
 #include <memset.h>
 #include <printf.h>
@@ -15,8 +16,6 @@
 #include <uaccess.h>
 #include <vfs.h>
 #include <waitq.h>
-
-#include <cpufunc.h>
 
 #define SEED_BITS    256
 #define RESEED_BITS  128
@@ -30,23 +29,6 @@ static uint64_t nonce;
 static unsigned calls;
 static volatile bool seeded;
 static struct waitq seeded_wq;
-
-static bool rdseed_ok, rdrand_ok;
-
-static bool hw64(uint64_t *v) {
-    for (int i = 0; i < 10; i++) {
-        unsigned char ok = 0;
-        if (rdseed_ok) {
-            __asm__ __volatile__("rdseed %0; setc %1" : "=r"(*v), "=qm"(ok));
-        } else if (rdrand_ok) {
-            __asm__ __volatile__("rdrand %0; setc %1" : "=r"(*v), "=qm"(ok));
-        }
-        if (ok) {
-            return true;
-        }
-    }
-    return false;
-}
 
 static void reseed_locked() {
     struct sha256 t = pool;
@@ -109,27 +91,23 @@ void random_init() {
     sha256_init(&pool);
 
     // Check for hardware RNG support
-    rdrand_ok = (cpuid(1).c >> 30) & 1;
-    rdseed_ok = cpuid(0).a >= 7 && (cpuid(7).b >> 18) & 1;
+    int per = 0;
+    const char *name = machdep_hwrng_probe(&per);
     uint64_t v[8];
     int got = 0;
 
     // 512 bits from hardware RNG
     for (int i = 0; i < 8; i++) {
-        got += hw64(&v[i]);
+        got += machdep_hwrng(&v[i]);
     }
-    int bits = got * (rdseed_ok ? 64 : 32);
+    int bits = got * per;
 
     // Add to pool
     uint64_t t[2] = {machdep_cycles(), (uint64_t)time_real()};
     random_add(t, sizeof(t), 0);
     random_add(v, sizeof(v), bits);
     memset(v, 0, sizeof(v));
-    printf("random: %s, %d bits from it\n",
-           rdseed_ok   ? "rdseed"
-           : rdrand_ok ? "rdrand"
-                       : "none",
-           bits);
+    printf("random: %s, %d bits from it\n", name, bits);
 }
 
 bool random_seeded() { return seeded; }

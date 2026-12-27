@@ -10,23 +10,6 @@
 #include "../mm/pmm.h"
 #include "pmap.h"
 
-__asm__(".text\n"
-        ".global __uaccess_copy\n"
-        ".type __uaccess_copy, @function\n"
-        "__uaccess_copy:\n"
-        "    mov rcx, rdx\n"
-        ".global __uaccess_begin\n"
-        "__uaccess_begin:\n"
-        "    rep movsb\n"
-        ".global __uaccess_end\n"
-        "__uaccess_end:\n"
-        "    xor eax, eax\n"
-        "    ret\n"
-        ".global __uaccess_fixup\n"
-        "__uaccess_fixup:\n"
-        "    mov rax, rcx\n"
-        "    ret\n");
-
 static int user_range(const void *uaddr, size_t n) {
     uintptr_t va = (uintptr_t)uaddr;
     if (curthread->uaccess_kernel) {

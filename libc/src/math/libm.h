@@ -5,6 +5,8 @@
 #include <math.h>
 #include <stdint.h>
 
+#include <ldbl.h>
+
 static inline uint64_t dbits(double x) {
     union {
         double f;
@@ -36,14 +38,6 @@ static inline float ffrom(uint32_t i) {
     } u = {i};
     return u.f;
 }
-
-union ldshape {
-    long double f;
-    struct {
-        uint64_t m;
-        uint16_t se;
-    } i;
-};
 
 static inline double __edom(double v) {
     errno = EDOM;
@@ -101,39 +95,6 @@ static inline float __tof(long double r) {
 double __check(double r, double x);
 float __checkf(float r, float x);
 long double __checkl(long double r, long double x);
-
-static inline long double __x87_f2xm1(long double x) {
-    __asm__("f2xm1" : "+t"(x));
-    return x;
-}
-
-static inline long double __x87_fscale(long double x, long double n) {
-    __asm__("fscale" : "+t"(x) : "u"(n));
-    return x;
-}
-
-static inline long double __x87_fyl2x(long double y, long double x) {
-    long double r;
-    __asm__("fyl2x" : "=t"(r) : "0"(x), "u"(y) : "st(1)");
-    return r;
-}
-
-static inline long double __x87_fyl2xp1(long double y, long double x) {
-    long double r;
-    __asm__("fyl2xp1" : "=t"(r) : "0"(x), "u"(y) : "st(1)");
-    return r;
-}
-
-static inline long double __x87_fpatan(long double y, long double x) {
-    long double r;
-    __asm__("fpatan" : "=t"(r) : "0"(x), "u"(y) : "st(1)");
-    return r;
-}
-
-static inline long double __x87_frndint(long double x) {
-    __asm__("frndint" : "+t"(x));
-    return x;
-}
 
 int __rem_pio2l(long double x, long double *hi, long double *lo);
 void __sincosl(long double x, long double *s, long double *c);

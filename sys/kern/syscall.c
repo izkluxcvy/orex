@@ -23,6 +23,7 @@
 #include <vfs.h>
 #include <vm.h>
 
+#include <cpufunc.h>
 #include <user.h>
 
 #define AT_SYMLINK_FOLLOW 0x400
@@ -507,7 +508,7 @@ static long sys_uname(struct utsname *u) {
     copy_name(n.nodename, hostname);
     copy_name(n.release, "0.1");
     copy_name(n.version, "#1 " __DATE__);
-    copy_name(n.machine, "x86_64");
+    copy_name(n.machine, MACHINE_NAME);
     copy_name(n.domainname, "(none)");
     return copy_to_user(u, &n, sizeof(n));
 }

@@ -4,12 +4,8 @@
 #include <pci.h>
 #include <printf.h>
 
-#include "apic.h"
-#include "io.h"
 #include "pmap.h"
 
-#define CONFIG_ADDR 0xcf8
-#define CONFIG_DATA 0xcfc
 #define MAX_DEVS    64
 
 #define PCI_COMMAND    0x04
@@ -28,29 +24,18 @@
 static struct pci_dev devs[MAX_DEVS];
 static int            ndevs;
 
-static uint32_t addr_of(uint8_t bus, uint8_t slot, uint8_t func, uint8_t off) {
-    return 0x8000'0000U | (uint32_t)bus << 16 | (uint32_t)slot << 11 |
-           (uint32_t)func << 8 | (off & 0xfc);
-}
-
-static uint32_t cfg_read(uint8_t bus, uint8_t slot, uint8_t func, uint8_t off) {
-    outl(CONFIG_ADDR, addr_of(bus, slot, func, off));
-    return inl(CONFIG_DATA);
-}
-
 uint32_t pci_read32(const struct pci_dev *d, uint8_t off) {
-    return cfg_read(d->bus, d->slot, d->func, off);
+    return pci_cfg_read(d->bus, d->slot, d->func, off);
 }
 uint16_t pci_read16(const struct pci_dev *d, uint8_t off) {
-    return cfg_read(d->bus, d->slot, d->func, off) >> ((off & 2) * 8);
+    return pci_cfg_read(d->bus, d->slot, d->func, off) >> ((off & 2) * 8);
 }
 uint8_t pci_read8(const struct pci_dev *d, uint8_t off) {
-    return cfg_read(d->bus, d->slot, d->func, off) >> ((off & 3) * 8);
+    return pci_cfg_read(d->bus, d->slot, d->func, off) >> ((off & 3) * 8);
 }
 
 void pci_write32(const struct pci_dev *d, uint8_t off, uint32_t v) {
-    outl(CONFIG_ADDR, addr_of(d->bus, d->slot, d->func, off));
-    outl(CONFIG_DATA, v);
+    pci_cfg_write(d->bus, d->slot, d->func, off, v);
 }
 
 void pci_write16(const struct pci_dev *d, uint8_t off, uint16_t v) {
@@ -91,7 +76,7 @@ static void size_bars(struct pci_dev *d) {
 }
 
 static void probe(uint8_t bus, uint8_t slot, uint8_t func) {
-    uint32_t id = cfg_read(bus, slot, func, 0);
+    uint32_t id = pci_cfg_read(bus, slot, func, 0);
     if ((id & 0xffff) == 0xffff || ndevs == MAX_DEVS) {
         return;
     }
@@ -101,7 +86,7 @@ static void probe(uint8_t bus, uint8_t slot, uint8_t func) {
                                          .func   = func,
                                          .vendor = (uint16_t)id,
                                          .device = (uint16_t)(id >> 16)};
-    uint32_t class    = cfg_read(bus, slot, func, 8);
+    uint32_t class    = pci_cfg_read(bus, slot, func, 8);
     d->class          = (uint8_t)(class >> 24);
     d->subclass       = (uint8_t)(class >> 16);
     if ((pci_read8(d, PCI_HEADER) & 0x7f) == 0) {
@@ -110,13 +95,17 @@ static void probe(uint8_t bus, uint8_t slot, uint8_t func) {
 }
 
 void pci_init() {
+    if (pci_cfg_init() != 0) {
+        printf("pci: no configuration space\n");
+        return;
+    }
     for (unsigned bus = 0; bus < 256; bus++) {
         for (uint8_t slot = 0; slot < 32; slot++) {
-            if ((cfg_read((uint8_t)bus, slot, 0, 0) & 0xffff) == 0xffff) {
+            if ((pci_cfg_read((uint8_t)bus, slot, 0, 0) & 0xffff) == 0xffff) {
                 continue;
             }
             int multi =
-                (cfg_read((uint8_t)bus, slot, 0, PCI_HEADER & 0xfc) >> 16) &
+                (pci_cfg_read((uint8_t)bus, slot, 0, PCI_HEADER & 0xfc) >> 16) &
                 0x80;
             for (uint8_t func = 0; func < (multi ? 8 : 1); func++) {
                 probe((uint8_t)bus, slot, func);
@@ -171,9 +160,14 @@ int pci_msix_route(const struct pci_dev *d, unsigned entry, uint8_t vector) {
     if (!e) {
         return -1;
     }
-    e[0] = 0xfee0'0000U | apic_id() << 12;
-    e[1] = 0;
-    e[2] = vector;
+    uint64_t addr;
+    uint32_t data;
+    if (pci_msi_message(vector, &addr, &data) != 0) {
+        return -1;
+    }
+    e[0] = (uint32_t)addr;
+    e[1] = (uint32_t)(addr >> 32);
+    e[2] = data;
     e[3] = 0;
     pci_write16(d, cap + 2, (uint16_t)((ctl | MSIX_ENABLE) & ~MSIX_FUNC_MASK));
     pci_write16(d, PCI_COMMAND, pci_read16(d, PCI_COMMAND) | CMD_INTX_OFF);

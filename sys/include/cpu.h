@@ -28,17 +28,4 @@ static_assert(offsetof(struct cpu, thread) == 24);
 extern struct cpu cpus[MAX_CPUS];
 extern int        ncpu;
 
-// TODO: avoid arch depends
-static inline struct cpu *curcpu() {
-    struct cpu *c;
-    __asm__ __volatile__("mov %0, gs:[16]" : "=r"(c));
-    return c;
-}
-
-static inline struct thread *curthread_load() {
-    struct thread *t;
-    __asm__ __volatile__("mov %0, gs:[24]" : "=r"(t));
-    return t;
-}
-
-#define curthread (curthread_load())
+#include "cpu_md.h" // curcpu, curthread

@@ -3,6 +3,7 @@
 #include <cpu.h>
 #include <printf.h>
 
+#include "cpufunc.h"
 #include "irq.h"
 
 static void (*sinks[PRINTF_MAX_SINKS])(char c);
@@ -20,7 +21,7 @@ static int out_lock(uint64_t *flags) {
     while (!__atomic_compare_exchange_n(&out_cpu, &free, me, 0,
                                         __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
         free = -1;
-        __asm__ __volatile__("pause");
+        cpu_relax();
     }
     return 1;
 }

@@ -13,13 +13,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <arch.h>
 #include <locale_impl.h>
 
 static volatile int lock;
 
 static void take() {
     while (__atomic_exchange_n(&lock, 1, __ATOMIC_ACQUIRE)) {
-        __builtin_ia32_pause();
+        __spin_pause();
     }
 }
 

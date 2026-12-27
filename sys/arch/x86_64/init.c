@@ -29,6 +29,30 @@ uint64_t machdep_ticks() { return ticks; }
 uint64_t machdep_cycles() { return rdtsc(); }
 uint64_t machdep_cycles_hz() { return tsc_hz; }
 
+static bool rdseed_ok, rdrand_ok;
+
+const char *machdep_hwrng_probe(int *bits) {
+    rdrand_ok = (cpuid(1).c >> 30) & 1;
+    rdseed_ok = cpuid(0).a >= 7 && (cpuid(7).b >> 18) & 1;
+    *bits = rdseed_ok ? 64 : 32;
+    return rdseed_ok ? "rdseed" : rdrand_ok ? "rdrand" : "none";
+}
+
+bool machdep_hwrng(uint64_t *v) {
+    for (int i = 0; i < 10; i++) {
+        unsigned char ok = 0;
+        if (rdseed_ok) {
+            __asm__ __volatile__("rdseed %0; setc %1" : "=r"(*v), "=qm"(ok));
+        } else if (rdrand_ok) {
+            __asm__ __volatile__("rdrand %0; setc %1" : "=r"(*v), "=qm"(ok));
+        }
+        if (ok) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void machdep_init() {
     serial_init();
     gdt_init();

@@ -32,7 +32,7 @@ int pthread_rwlockattr_getpshared(const pthread_rwlockattr_t *__restrict a,
     return 0;
 }
 
-int pshared_rwlockattr_setpshared(pthread_rwlockattr_t *a, int pshared) {
+int pthread_rwlockattr_setpshared(pthread_rwlockattr_t *a, int pshared) {
     int e = pshared_ok(pshared);
     if (!e) {
         a->__attr = (unsigned)pshared;
@@ -113,6 +113,16 @@ int pthread_rwlock_timedrdlock(pthread_rwlock_t *__restrict l,
 int pthread_rwlock_timedwrlock(pthread_rwlock_t *__restrict l,
                                const struct timespec *__restrict abs) {
     return rwlock(l, 1, 0, CLOCK_REALTIME, abs);
+}
+
+int pthread_rwlock_clockrdlock(pthread_rwlock_t *__restrict l, clockid_t clock,
+                               const struct timespec *__restrict abs) {
+    return rwlock(l, 0, 0, clock, abs);
+}
+
+int pthread_rwlock_clockwrlock(pthread_rwlock_t *__restrict l, clockid_t clock,
+                               const struct timespec *__restrict abs) {
+    return rwlock(l, 1, 0, clock, abs);
 }
 
 int pthread_rwlock_unlock(pthread_rwlock_t *l) {
@@ -213,14 +223,14 @@ int pthread_spin_destroy(pthread_spinlock_t *l) {
     return 0;
 }
 
-int pthread_spinlock(pthread_spinlock_t *l) {
+int pthread_spin_lock(pthread_spinlock_t *l) {
     int tid = __pthread_self()->tid;
     if (*l == tid) {
         return EDEADLK;
     }
     for (int n = 0; __sync_val_compare_and_swap(l, 0, tid) != 0; n++) {
         if (n & 15) {
-            __builtin_ia32_pause();
+            __spin_pause();
         } else {
             sched_yield();
         }

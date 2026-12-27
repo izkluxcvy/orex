@@ -1,6 +1,7 @@
 #include <stdint.h>
 
 #include <cpu.h>
+#include <ktime.h>
 #include <panic.h>
 #include <printf.h>
 #include <spinlock.h>
@@ -48,12 +49,12 @@ uint64_t spin_lock_irqsave(struct spinlock *lk) {
     }
 
     if (__atomic_exchange_n(&lk->held, 1, __ATOMIC_ACQUIRE)) {
-        uint64_t start = rdtsc();
+        uint64_t start = machdep_cycles();
         int      told  = 0;
         do {
             while (__atomic_load_n(&lk->held, __ATOMIC_RELAXED)) {
-                __asm__ __volatile__("pause");
-                if (!told && rdtsc() - start > STUCK_CYCLES) {
+                cpu_relax();
+                if (!told && machdep_cycles() - start > STUCK_CYCLES) {
                     stuck(lk);
                     told = 1;
                 }

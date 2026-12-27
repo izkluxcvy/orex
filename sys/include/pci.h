@@ -24,3 +24,10 @@ uint8_t pci_find_cap(const struct pci_dev *d, uint8_t id, uint8_t from);
 void    pci_enable(const struct pci_dev *d);
 void   *pci_map_bar(const struct pci_dev *d, int bar, uint64_t off, size_t len);
 int     pci_msix_route(const struct pci_dev *d, unsigned entry, uint8_t vector);
+
+// Machine-dependent: arch/$(ARCH)/pci_md.c
+int      pci_cfg_init();
+uint32_t pci_cfg_read(uint8_t bus, uint8_t slot, uint8_t func, uint8_t off);
+void     pci_cfg_write(uint8_t bus, uint8_t slot, uint8_t func, uint8_t off,
+                       uint32_t v);
+int      pci_msi_message(uint8_t vector, uint64_t *addr, uint32_t *data);

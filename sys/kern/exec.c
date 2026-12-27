@@ -25,7 +25,7 @@ static int bad_header(const Elf64_Ehdr *eh) {
            eh->e_ident[2] != 'L' || eh->e_ident[3] != 'F' ||
            eh->e_ident[4] != ELFCLASS64 ||
            (eh->e_type != ET_EXEC && eh->e_type != ET_DYN) ||
-           eh->e_machine != EM_X86_64 ||
+           eh->e_machine != ELF_MACHINE ||
            eh->e_phentsize != sizeof(Elf64_Phdr) ||
            eh->e_phnum > EXEC_PHNUM_MAX;
 }
@@ -260,7 +260,7 @@ int exec_setup_stack(struct vmspace *vm, const struct exec_args *a,
         AT_EUID,   c->euid,
         AT_GID,    c->rgid,
         AT_EGID,   c->egid,
-        AT_HWCAP,  cpuid(1).d,
+        AT_HWCAP,  cpu_hwcap(),
         AT_CLKTCK, 100,
         AT_SECURE, c->euid != c->ruid || c->egid != c->rgid,
         AT_RANDOM, random,

@@ -68,7 +68,7 @@ struct thread {
     uintptr_t tls;
     uintptr_t clear_tid;
     uintptr_t robust_list;
-    alignas(16) uint8_t fpu[512];
+    alignas(16) uint8_t fpu[FPU_STATE_SIZE];
 
     int detached;
     struct waitq joiners;

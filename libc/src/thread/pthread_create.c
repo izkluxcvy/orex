@@ -33,35 +33,6 @@ static struct attr defaults() {
     return (struct attr){.stacksize = DEFAULT_STACK, .guardsize = PAGE};
 }
 
-int __clone(int (*fn)(void *), void *stack, int flags, void *arg, int *ptid,
-            void *tls, int *ctid);
-__asm__(".text\n"
-        ".global __clone\n"
-        ".type __clone,@function\n"
-        "__clone:\n"
-        "  and rsi, -16\n"
-        "  sub rsi, 16\n"
-        "  mov [rsi + 8], rcx\n" // arg
-        "  mov [rsi], rdi\n"     // fn
-        "  mov r10, [rsp + 8]\n" // ctid
-        "  mov rdi, rdx\n"       // flags
-        "  mov rdx, r8\n"        // ptid
-        "  mov r8, r9\n"         // tls
-        "  mov eax, 56\n"        // SYS_clone
-        "  syscall\n"
-        "  test eax, eax\n"
-        "  jnz 1f\n"
-        "  xor ebp, ebp\n"
-        "  pop rax\n"
-        "  pop rdi\n"
-        "  call rax\n"
-        "  mov edi, eax\n"
-        "  mov rax, 60\n" // SYS_exit
-        "  syscall\n"
-        "  hlt\n"
-        "1:\n"
-        "  ret\n");
-
 static int start(void *arg) {
     struct pthread *self = arg;
     __pthread_robust_init(self);
@@ -118,7 +89,7 @@ int pthread_create(pthread_t *__restrict res,
                     CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND |
                         CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS |
                         CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID,
-                    t, (int *)&t->tid, t, (int *)&t->tid);
+                    t, (int *)&t->tid, (void *)TP_FROM_SELF(t), (int *)&t->tid);
     __syscall4(SYS_rt_sigprocmask, SIG_SETMASK, (long)&old, 0, 8);
     if (r < 0) {
         __atomic_fetch_sub(&__libc_threads.threads_minus_1, 1,
@@ -138,18 +109,6 @@ int pthread_create(pthread_t *__restrict res,
     }
     *res = (pthread_t)t;
     return 0;
-}
-
-[[noreturn]] static void unmap_self(void *base, size_t size) {
-    __asm__ __volatile__("mov eax, 11\n" // SYS_munmap
-                         "syscall\n"
-                         "xor edi, edi\n"
-                         "mov eax, 60\n" // SYS_exit
-                         "syscall"
-                         :
-                         : "D"(base), "S"(size)
-                         : "rax", "rcx", "r11", "memory");
-    __builtin_unreachable();
 }
 
 void pthread_exit(void *result) {
@@ -184,7 +143,7 @@ void pthread_exit(void *result) {
     if (old == DT_DETACHED && self->map_base) {
         __syscall1(SYS_set_tid_address, 0);
         __syscall2(SYS_set_robust_list, 0, 24);
-        unmap_self(self->map_base, self->map_size);
+        __unmap_self(self->map_base, self->map_size);
     }
     while (1) {
         __syscall1(SYS_exit, 0);
@@ -343,6 +302,14 @@ int pthread_attr_setinheritsched(pthread_attr_t *a, int inherit) {
 int pthread_attr_getschedpolicy(const pthread_attr_t *__restrict a,
                                 int *__restrict policy) {
     *policy = CA(a)->policy;
+    return 0;
+}
+
+int pthread_attr_setschedpolicy(pthread_attr_t *a, int policy) {
+    if (policy != SCHED_OTHER && policy != SCHED_FIFO && policy != SCHED_RR) {
+        return EINVAL;
+    }
+    A(a)->policy = policy;
     return 0;
 }
 

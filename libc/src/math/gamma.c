@@ -273,9 +273,7 @@ float tgammaf(float x) {
 }
 
 static long double expmsq(long double x) {
-    union ldshape u = {x};
-    u.i.m &= 0xffffffff00000000ULL;
-    long double h = u.f;
+    long double h = __ld_high(x);
     return expl(-h * h) * expl(-(x - h) * (x + h));
 }
 

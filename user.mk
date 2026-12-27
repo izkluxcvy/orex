@@ -7,8 +7,9 @@ AR := llvm-ar
 BASE_CFLAGS := -target $(ARCH)-elf -std=c23 -masm=intel -Wall -Wextra -O2
 BASE_CFLAGS += -fPIE -MMD -MP
 
-LIBC_INC := -nostdlibinc -isystem $(BASEDIR)/libc/include
-COMPAT_INC := -nostdlibinc -isystem $(BASEDIR)/compat/include -isystem $(BASEDIR)/libc/include
+LIBC_HDRS := -isystem $(BASEDIR)/libc/arch/$(ARCH)/include -isystem $(BASEDIR)/libc/include
+LIBC_INC := -nostdlibinc $(LIBC_HDRS)
+COMPAT_INC := -nostdlibinc -isystem $(BASEDIR)/compat/include $(LIBC_HDRS)
 SSP := -fstack-protector-strong
 APP_CFLAGS := $(BASE_CFLAGS) $(LIBC_INC) $(SSP)
 UTIL_CFLAGS := $(BASE_CFLAGS) $(COMPAT_INC) $(SSP)

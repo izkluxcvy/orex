@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <arch.h>
 #include <locale_impl.h>
 
 struct __locale_struct __global_locale = {
@@ -20,7 +21,7 @@ static volatile int lock;
 
 static void take() {
     while (__atomic_exchange_n(&lock, 1, __ATOMIC_ACQUIRE)) {
-        __builtin_ia32_pause();
+        __spin_pause();
     }
 }
 

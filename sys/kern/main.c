@@ -1,5 +1,6 @@
 #include <stdint.h>
 
+#include <acpi.h>
 #include <blk.h>
 #include <boot_info.h>
 #include <cmdline.h>
@@ -25,7 +26,6 @@
 #include <vfs.h>
 #include <virtio.h>
 
-#include "acpi.h"
 #include "pmap.h"
 
 static int strcmp_k(const char *a, const char *b) {

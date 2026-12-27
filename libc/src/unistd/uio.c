@@ -9,7 +9,7 @@ ssize_t readv(int fd, const struct iovec *iov, int count) {
     return __syscall_ret(__scp3(SYS_readv, fd, (long)iov, count));
 }
 
-ssize_t wirtev(int fd, const struct iovec *iov, int count) {
+ssize_t writev(int fd, const struct iovec *iov, int count) {
     return __syscall_ret(__scp3(SYS_writev, fd, (long)iov, count));
 }
 

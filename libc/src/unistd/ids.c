@@ -36,6 +36,16 @@ int setresgid(gid_t rgid, gid_t egid, gid_t sgid) {
         __syscall3(SYS_setresgid, (int)rgid, (int)egid, (int)sgid));
 }
 
+int getresuid(uid_t *ruid, uid_t *euid, uid_t *suid) {
+    return (int)__syscall_ret(
+        __syscall3(SYS_getresuid, (long)ruid, (long)euid, (long)suid));
+}
+
+int getresgid(gid_t *rgid, gid_t *egid, gid_t *sgid) {
+    return (int)__syscall_ret(
+        __syscall3(SYS_getresgid, (long)rgid, (long)egid, (long)sgid));
+}
+
 int getgroups(int n, gid_t list[]) {
     return (int)__syscall_ret(__syscall2(SYS_getgroups, n, (long)list));
 }

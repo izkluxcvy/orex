@@ -269,7 +269,7 @@ int signal_frame_push(void *frame, const struct k_sigaction *act,
         sp = alt->sp + alt->size;
     }
 
-    alignas(16) uint8_t fp[512];
+    alignas(16) uint8_t fp[FPU_STATE_SIZE];
     uintptr_t fpaddr = (sp - sizeof(fp)) & ~(uintptr_t)63;
     uintptr_t fa = ((fpaddr - sizeof(struct rt_sigframe)) & ~(uintptr_t)15) - 8;
 
@@ -341,7 +341,7 @@ int signal_frame_pop(void *frame, uint64_t *blocked, struct k_stack *alt,
     if (m->rip >= USER_TOP || m->rsp >= USER_TOP) {
         return -EFAULT;
     }
-    alignas(16) uint8_t fp[512];
+    alignas(16) uint8_t fp[FPU_STATE_SIZE];
     if (m->fpstate) {
         if (copy_from_user(fp, (void *)m->fpstate, sizeof(fp)) != 0) {
             return -EFAULT;

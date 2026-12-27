@@ -221,7 +221,7 @@ static int lock(pthread_mutex_t *m, clockid_t clock,
     }
     if (__sync_val_compare_and_swap(&m->__lock, 0, 1) != 0) {
         for (int spin = 0; spin < 100 && m->__lock; spin++) {
-            __builtin_ia32_pause();
+            __spin_pause();
         }
         while (__atomic_exchange_n(&m->__lock, 2, __ATOMIC_ACQUIRE) != 0) {
             int e = __timedwait_p(&m->__lock, 2, clock, abs, 0, shared(m));

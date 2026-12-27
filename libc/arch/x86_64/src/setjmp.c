@@ -1,6 +1,4 @@
 #include <setjmp.h>
-#include <signal.h>
-#include <stddef.h>
 
 __attribute__((naked)) static void save() {
     __asm__ __volatile__("mov [rdi], rbx\n\t"
@@ -58,14 +56,6 @@ __attribute__((naked)) void longjmp(jmp_buf env, int val) {
                          "mov r15, [rdi + 40]\n\t"
                          "mov rsp, [rdi + 48]\n\t"
                          "jmp qword ptr [rdi + 56]");
-}
-
-void siglongjmp(sigjmp_buf env, int val) {
-    if (env->__saved) {
-        sigset_t mask = {{env->__mask}};
-        sigprocmask(SIG_SETMASK, &mask, nullptr);
-    }
-    longjmp(env, val);
 }
 
 int _setjmp(jmp_buf env) __attribute__((alias("setjmp")));

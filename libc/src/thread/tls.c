@@ -18,7 +18,6 @@ struct phdr {
 #define PT_TLS       7
 #define PROT_RW      3
 #define MAP_PRIVANON 0x22
-#define ARCH_SET_FS  0x1002
 
 struct tls_module __tls_mods[TLS_MODULES_MAX];
 size_t __tls_nmods, __tls_nstatic;
@@ -66,7 +65,7 @@ __attribute__((no_stack_protector)) struct pthread *__tls_place(void *mem,
                    __tls_mods[i].filesz);
         }
     }
-    struct pthread *self = (struct pthread *)tp;
+    struct pthread *self = SELF_FROM_TP(tp);
     self->tcb.self = &self->tcb;
     return self;
 }
@@ -98,7 +97,7 @@ __attribute__((no_stack_protector)) void __init_tls() {
         __stack_chk_guard = self->tcb.stack_guard;
         self->tcb.pointer_guard = rnd[1];
     }
-    if (__syscall2(SYS_arch_prctl, ARCH_SET_FS, (long)self) != 0) {
+    if (__set_tp(TP_FROM_SELF(self)) != 0) {
         __syscall1(SYS_exit_group, 127);
     }
     self->tid = (int)__syscall1(SYS_set_tid_address, (long)&self->tid);
