@@ -23,6 +23,7 @@ typedef int pid_t;
 
 #define PROC_NAME_MAX 16
 #define PROC_FD_MAX   256
+#define PROC_CMD_MAX  256
 
 #define WNOHANG    1
 #define WUNTRACED  2
@@ -61,6 +62,8 @@ struct proc {
     struct tty *ctty;
     int execed;
     char name[PROC_NAME_MAX];
+    char cmdline[PROC_CMD_MAX];
+    size_t cmdline_len;
     int64_t start_time;
     enum proc_state state;
     int status;

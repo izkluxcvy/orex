@@ -35,6 +35,7 @@ struct thread {
     char name[THREAD_NAME_MAX];
 
     enum thread_state state;
+    uintptr_t wchan;
     int policy;
     int priority;
     int base_priority;

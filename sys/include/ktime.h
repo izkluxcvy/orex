@@ -27,15 +27,16 @@ uint64_t machdep_cycles();
 uint64_t machdep_cycles_hz();
 uint64_t rtc_read();
 
-void     time_init();
-void     time_tick(int user);
+void time_init();
+void time_tick(int user);
 uint64_t time_mono();
-int64_t  time_real();
+int64_t time_real();
 
 int sleep_until(struct waitq *wq, uint64_t deadline);
 
-void     time_switch(struct thread *prev, struct thread *next);
+void time_switch(struct thread *prev, struct thread *next);
 uint64_t time_thread_cpu(struct thread *t);
+uint64_t time_proc_cpu(const struct proc *p);
 
 void time_fork(struct proc *child);
 void time_exec(struct proc *p);

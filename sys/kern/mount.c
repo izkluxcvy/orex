@@ -5,6 +5,7 @@
 #include <memcmp.h>
 #include <mutex.h>
 #include <proc.h>
+#include <procfs.h>
 #include <tmpfs.h>
 #include <uaccess.h>
 #include <vfs.h>
@@ -59,6 +60,8 @@ static long mount_(const char *usrc, const char *utarget, const char *utype,
         }
     } else if (is(type, "tmpfs")) {
         fs = tmpfs_create(01777);
+    } else if (is(type, "proc")) {
+        fs = procfs_create();
     } else if (is(type, "devfs")) {
         fs = devfs_create();
     } else {

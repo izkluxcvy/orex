@@ -17,8 +17,8 @@
 #define EFER_NXE (1ull << 11)
 #define CR0_WP   (1ULL << 16)
 
-struct pmap     kernel_pmap;
-uintptr_t       dmap_offset;
+struct pmap kernel_pmap;
+uintptr_t dmap_offset;
 static uint64_t nx_bit;
 
 static inline uint64_t read_cr3() {
@@ -72,7 +72,7 @@ static uint64_t *pte_lookup(uintptr_t pml4, uintptr_t va) {
 }
 
 int pmap_enter(struct pmap *pm, uintptr_t va, uintptr_t pa, uint64_t flags) {
-    uint64_t  user  = flags & PMAP_USER;
+    uint64_t user = flags & PMAP_USER;
     uint64_t *table = phys_to_virt(pm->pml4);
 
     for (int shift = 39; shift > 12; shift -= 9) {
@@ -82,7 +82,11 @@ int pmap_enter(struct pmap *pm, uintptr_t va, uintptr_t pa, uint64_t flags) {
         }
     }
 
+    uint64_t old = table[index_at(va, 12)];
     table[index_at(va, 12)] = (pa & PMAP_ADDR) | flags | PMAP_PRESENT;
+    if (user && !(old & PMAP_PRESENT)) {
+        __atomic_add_fetch(&pm->resident, 1, __ATOMIC_RELAXED);
+    }
     invlpg(va);
     return 0;
 }
@@ -94,9 +98,12 @@ uint64_t pmap_pte(struct pmap *pm, uintptr_t va) {
 
 uint64_t pmap_remove(struct pmap *pm, uintptr_t va) {
     uint64_t *pte = pte_lookup(pm->pml4, va);
-    uint64_t  old = pte ? *pte : 0;
+    uint64_t old = pte ? *pte : 0;
     if (old & PMAP_PRESENT) {
         *pte = 0;
+        if (old & PMAP_USER) {
+            __atomic_sub_fetch(&pm->resident, 1, __ATOMIC_RELAXED);
+        }
         invlpg(va);
     }
     return old;
@@ -146,7 +153,7 @@ static uintptr_t mmio_next = MMIO_VBASE;
 
 void *kmap_mmio(uintptr_t pa, size_t len) {
     uintptr_t first = pa & ~(PAGE_SIZE - 1);
-    uintptr_t end   = (pa + len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    uintptr_t end = (pa + len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
     if (!len || mmio_next + (end - first) > MMIO_VLIMIT) {
         return nullptr;
     }
@@ -167,7 +174,7 @@ int pmap_user_accesible(uintptr_t va, size_t len, int write) {
     }
 
     uintptr_t pml4 = read_cr3() & PMAP_ADDR;
-    uint64_t  need = PMAP_PRESENT | PMAP_USER | (write ? PMAP_WRITE : 0);
+    uint64_t need = PMAP_PRESENT | PMAP_USER | (write ? PMAP_WRITE : 0);
     for (uintptr_t p = va & ~(PAGE_SIZE - 1); p < va + len; p += PAGE_SIZE) {
         uint64_t *pte = pte_lookup(pml4, p);
         if (!pte || (*pte & need) != need) {
@@ -179,7 +186,7 @@ int pmap_user_accesible(uintptr_t va, size_t len, int write) {
 
 static void map_2m(uint64_t *pml4, uintptr_t va, uintptr_t pa) {
     uint64_t *pdpt = table_walk(pml4, index_at(va, 39), 0);
-    uint64_t *pd   = pdpt ? table_walk(pdpt, index_at(va, 30), 0) : nullptr;
+    uint64_t *pd = pdpt ? table_walk(pdpt, index_at(va, 30), 0) : nullptr;
     if (pd) {
         pd[index_at(va, 21)] = pa | PMAP_PRESENT | PMAP_WRITE | PMAP_HUGE;
     }
@@ -212,7 +219,7 @@ void pmap_bootstrap(const struct boot_info *bi) {
     uint64_t *boot = phys_to_virt(read_cr3() & PMAP_ADDR);
 
     uintptr_t pml4_pa = pmm_alloc_page();
-    uint64_t *pml4    = phys_to_virt(pml4_pa);
+    uint64_t *pml4 = phys_to_virt(pml4_pa);
 
     for (unsigned i = KERNEL_HALF; i < ENTRIES - 1; i++) {
         pml4[i] = pmm_alloc_page() | PMAP_PRESENT | PMAP_WRITE;
@@ -225,7 +232,7 @@ void pmap_bootstrap(const struct boot_info *bi) {
     dmap_range(pml4, bi->fb.base, bi->fb.size);
 
     kernel_pmap.pml4 = pml4_pa;
-    dmap_offset      = DMAP_BASE;
+    dmap_offset = DMAP_BASE;
     write_cr3(pml4_pa);
 }
 
@@ -235,6 +242,7 @@ struct pmap *pmap_create() {
         return nullptr;
     }
     pm->pml4 = pmm_alloc_page();
+    pm->resident = 0;
     if (!pm->pml4) {
         kfree(pm);
         return nullptr;
@@ -304,6 +312,7 @@ static int free_leaf(uintptr_t va, uint64_t *pte, void *ctx) {
 
 void pmap_clear_user(struct pmap *pm) {
     walk_user(pm, free_leaf, nullptr, 1);
+    pm->resident = 0;
     uint64_t flags = irq_save();
     // If the current CR3 is the one we just cleared, reload it to flush TLB.
     if ((read_cr3() & PMAP_ADDR) == pm->pml4) {
@@ -338,7 +347,7 @@ static int copy_leaf(uintptr_t va, uint64_t *pte, void *ctx) {
 }
 
 int pmap_copy_user(struct pmap *dst, struct pmap *src) {
-    int      err   = walk_user(src, copy_leaf, dst, 0);
+    int err = walk_user(src, copy_leaf, dst, 0);
     uint64_t flags = irq_save();
     if ((read_cr3() & PMAP_ADDR) == src->pml4) {
         write_cr3(src->pml4);

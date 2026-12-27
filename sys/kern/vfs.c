@@ -4,6 +4,7 @@
 #include <blk.h>
 #include <cred.h>
 #include <errno.h>
+#include <kbuf.h>
 #include <kmalloc.h>
 #include <ktime.h>
 #include <lock.h>
@@ -629,6 +630,24 @@ void vfs_shutdown() {
         }
     }
     blk_sync();
+}
+
+void vfs_report_mounts(struct kbuf *b) {
+    uint64_t flags = spin_lock_irqsave(&vnode_lock);
+    for (struct mount *m = root_mount; m;
+         m = m == root_mount ? mount_list : m->next) {
+        kb_puts(b, m->fs->name ? m->fs->name : "none");
+        kb_putc(b, ' ');
+        kb_text(b, m->path, '!');
+        kb_putc(b, ' ');
+        kb_puts(b, m->fs->vops->write ? "rw" : "ro");
+        if (m->fs->blk) {
+            kb_puts(b, " /dev/");
+            kb_puts(b, m->fs->blk->name);
+        }
+        kb_putc(b, '\n');
+    }
+    spin_unlock_irqrestore(&vnode_lock, flags);
 }
 
 static long fsize_room(uint64_t off, size_t n) {

@@ -48,7 +48,7 @@ void time_switch(struct thread *prev, struct thread *next) {
     next->start_ns = now;
 }
 
-static uint64_t proc_cpu(struct proc *p) {
+static uint64_t proc_cpu(const struct proc *p) {
     uint64_t ns = p->cpu_ns;
     for (struct thread *t = p->threads; t; t = t->proc_next) {
         ns += thread_cpu(t);
@@ -57,6 +57,7 @@ static uint64_t proc_cpu(struct proc *p) {
 }
 
 uint64_t time_thread_cpu(struct thread *t) { return thread_cpu(t); }
+uint64_t time_proc_cpu(const struct proc *p) { return proc_cpu(p); }
 
 #define CPUCLOCK_PID(c)    (~(c) >> 3)
 #define CPUCLOCK_SCHED     2

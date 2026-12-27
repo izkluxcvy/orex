@@ -15,6 +15,7 @@
 #include <pci.h>
 #include <printf.h>
 #include <proc.h>
+#include <procfs.h>
 #include <ramfs.h>
 #include <random.h>
 #include <sched.h>
@@ -98,6 +99,9 @@ void kern_main(struct boot_info *boot_info) {
     int err = vfs_mount("/dev", devfs_create());
     if (err) {
         printf("main: cannot mount devfs on /dev: %d\n", err);
+    }
+    if ((err = vfs_mount("/proc", procfs_create())) != 0) {
+        printf("main: cannot mount procfs on /proc: %d\n", err);
     }
 
     if ((err = vfs_mount("/run", tmpfs_create(0755))) != 0 && err != -ENOENT) {

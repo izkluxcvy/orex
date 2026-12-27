@@ -194,6 +194,23 @@ static int load_program(struct vmspace *vm, const char *path,
     return err;
 }
 
+static void set_cmdline(struct proc *p, const struct exec_args *a) {
+    size_t n = 0;
+    for (int i = 0, off = 0; i < a->argc && (size_t)off < a->len; i++) {
+        size_t len = 0;
+        while ((size_t)off + len < a->len && a->buf[off + len]) {
+            len++;
+        }
+        if (n + len + 1 > PROC_CMD_MAX) {
+            break;
+        }
+        memcpy(p->cmdline + n, a->buf + off, len + 1);
+        n += len + 1;
+        off += (int)len + 1;
+    }
+    p->cmdline_len = n;
+}
+
 struct proc *proc_spawn(const char *path, const char *const *argv,
                         const char *const *envp) {
     struct proc *p = proc_alloc(path);
@@ -207,6 +224,7 @@ struct proc *proc_spawn(const char *path, const char *const *argv,
     p->cred = curproc()->cred;
     if (!err) {
         err = load_program(p->vm, path, nullptr, &a, e, &p->cred);
+        set_cmdline(p, &a);
         exec_args_free(&a);
     }
 
@@ -263,6 +281,7 @@ int proc_exec(const char *path, struct vnode *given,
 
     vm_destroy(old);
     set_name(p, path);
+    set_cmdline(p, a);
     signal_exec(p);
     time_exec(p);
     p->execed = 1;
@@ -325,6 +344,8 @@ pid_t proc_fork() {
     sched_setscheduler(child->threads, curthread->policy,
                        curthread->base_priority);
     child->cred = parent->cred;
+    memcpy(child->cmdline, parent->cmdline, parent->cmdline_len);
+    child->cmdline_len = parent->cmdline_len;
     signal_fork(child, parent);
     time_fork(child);
     fd_fork(child, parent);

@@ -30,9 +30,13 @@ void waitq_remove(struct waitq *wq, struct thread *t) {
 void waitq_sleep(struct waitq *wq) {
     struct thread *t = curthread;
 
+    if (!t->sleep_wq) {
+        t->wchan = (uintptr_t)__builtin_return_address(0);
+    }
+
     t->state = THREAD_BLOCKED;
-    t->next  = nullptr;
-    t->prev  = wq->tail;
+    t->next = nullptr;
+    t->prev = wq->tail;
     if (wq->tail) {
         wq->tail->next = t;
     } else {
@@ -48,6 +52,7 @@ int waitq_sleep_intr(struct waitq *wq) {
         return -EINTR;
     }
     curthread->sleep_wq = wq;
+    curthread->wchan = (uintptr_t)__builtin_return_address(0);
     waitq_sleep(wq);
     curthread->sleep_wq = nullptr;
     return signal_pending() ? -EINTR : 0;

@@ -30,7 +30,7 @@ SRCS += arch/$(ARCH)/entry.c arch/$(ARCH)/init.c arch/$(ARCH)/serial.c \
 SRCS += mm/init.c mm/pmm.c mm/kmalloc.c
 SRCS += dev/console.c dev/ps2kbd.c dev/pci.c dev/virtio.c dev/virtio_blk.c \
 		dev/virtio_rng.c
-SRCS += fs/ramfs.c fs/devfs.c fs/ext2.c fs/tmpfs.c
+SRCS += fs/ramfs.c fs/devfs.c fs/ext2.c fs/tmpfs.c fs/procfs.c
 SRCS += lib/printf.c lib/memcmp.c lib/crypto.c
 OBJS := $(SRCS:%.c=$(OBJDIR)/sys/%.o)
 

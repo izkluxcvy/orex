@@ -194,6 +194,8 @@ int vfs_umount(const char *path);
 int vfs_remount(const char *path, int ro);
 struct blkdev;
 int vfs_blk_mounted(struct blkdev *dev);
+struct kbuf;
+void vfs_report_mounts(struct kbuf *b);
 struct vnode *vfs_root();
 
 #define VFS_FOLLOW 1
