@@ -13,26 +13,27 @@ CFLAGS += -mcmodel=small -fno-builtin
 CFLAGS += -MMD -MP
 INCLUDE := -I../include
 
-OBJS := entry.o main.o ../lib/elf.o64 ../lib/printf.o64 ../arch/$(ARCH)/paging.o64
+O := $(OBJDIR)/stand/biosboot
+OBJS := $(O)/entry.o $(O)/main.o $(O)/elf.o $(O)/printf.o $(O)/paging.o
+vpath %.c ../lib ../arch/$(ARCH)
 
 .PHONY: all
 
 all: $(MBR) $(STAGE2)
 
-%.o: %.S
+$(O)/%.o: %.S
+	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(INCLUDE) -c -o $@ $<
 
-%.o: %.c
+$(O)/%.o: %.c
+	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(INCLUDE) -c -o $@ $<
 
-%.o64: %.c
-	$(CC) $(CFLAGS) $(INCLUDE) -c -o $@ $<
-
-$(MBR): mbr.o mbr.ld
-	$(LD) -T mbr.ld -o $@ mbr.o
+$(MBR): $(O)/mbr.o mbr.ld
+	$(LD) -T mbr.ld -o $@ $(O)/mbr.o
 	# test $$(stat -c %s $@) -le 440
 
 $(STAGE2): $(OBJS) stage2.ld
 	$(LD) -T stage2.ld -o $@ $(OBJS)
 
--include $(OBJS:=.d)
+-include $(OBJS:.o=.d) $(O)/mbr.d

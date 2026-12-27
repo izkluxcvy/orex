@@ -1,7 +1,7 @@
 BASEDIR := .
 include common.mk
 
-SUBDIRS := stand sys user
+SUBDIRS := stand sys libc compat bin examples distrib
 
 DISK := $(BINDIR)/disk.img
 MKDISK := python3 stand/tools/mkdisk.py
@@ -13,6 +13,9 @@ all: $(SUBDIRS)
 $(SUBDIRS):
 	mkdir -p $(BINDIR)
 	$(MAKE) -C $@
+
+bin examples: libc compat
+distrib: bin examples
 
 disk: all
 	test -f $(BINDIR)/cmdline.txt || echo "console=console" > $(BINDIR)/cmdline.txt
@@ -28,8 +31,4 @@ run: disk
 		-device virtio-rng-pci,disable-legacy=on -cpu max
 
 clean:
-	find . -name '*.o' -delete
-	find . -name '*.o64' -delete
-	find . -name '*.d' -delete
-	find . -name '*.a' -delete
-	rm -rf $(BINDIR)
+	rm -rf $(BUILD)

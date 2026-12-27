@@ -32,13 +32,14 @@ SRCS += dev/console.c dev/ps2kbd.c dev/pci.c dev/virtio.c dev/virtio_blk.c \
 		dev/virtio_rng.c
 SRCS += fs/ramfs.c fs/devfs.c fs/ext2.c fs/tmpfs.c
 SRCS += lib/printf.c lib/memcmp.c lib/crypto.c
-OBJS := $(SRCS:.c=.o)
+OBJS := $(SRCS:%.c=$(OBJDIR)/sys/%.o)
 
 .PHONY: all
 
 all: $(TARGET)
 
-%.o: %.c
+$(OBJDIR)/sys/%.o: %.c
+	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(INCLUDE) -c -o $@ $<
 
 $(TARGET): $(OBJS) arch/$(ARCH)/kernel.ld

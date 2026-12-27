@@ -2,4 +2,6 @@ ARCH ?= x86_64
 BOOT ?= biosboot
 
 BASEDIR ?= .
-BINDIR := $(BASEDIR)/bin
+BUILD := $(BASEDIR)/build
+BINDIR := $(BUILD)/bin
+OBJDIR := $(BUILD)/obj
