@@ -496,13 +496,14 @@ long sys_setitimer(long which, const void *unew, void *uold) {
         return -ENOMEM;
     }
     uint64_t flags = spin_lock_irqsave(&sched_lock);
-    if (t) {
+    if (t && !p->itimer_real) { // another thread may have made one meanwhile
         *t = (struct ktimer){.kind = KT_SIGNAL,
                              .proc = p,
                              .signo = SIGALRM,
                              .code = SI_KERNEL,
                              .notify = 1};
         p->itimer_real = t;
+        t = nullptr;
     }
     itimer_get(p, (int)which, &old);
     if (unew) {
@@ -520,6 +521,7 @@ long sys_setitimer(long which, const void *unew, void *uold) {
         }
     }
     spin_unlock_irqrestore(&sched_lock, flags);
+    kfree(t);
     return uold ? copy_to_user(uold, &old, sizeof(old)) : 0;
 }
 

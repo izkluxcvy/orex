@@ -11,7 +11,7 @@ DEBUGFS := /usr/sbin/debugfs
 ROOTFS_SIZE = 32M
 ROOTFS_BLOCK = 1024
 
-STATIC := $(shell find ../etc -type f)
+STATIC := $(shell find ../etc ../share -type f)
 BUILT := $(shell find $(ROOT)/bin -type f)
 SETGID_BINS := write
 SETUID_BINS := newgrp passwd su
@@ -22,6 +22,7 @@ all: $(TARGET) $(ROOTFS)
 
 $(TARGET): owners mkcpio.py $(STATIC) $(BUILT)
 	cp -r ../etc $(ROOT)
+	mkdir -p $(ROOT)/usr && cp -r ../share $(ROOT)/usr/
 	mkdir -p $(ROOT)/dev $(ROOT)/mnt $(ROOT)/proc $(ROOT)/run $(ROOT)/tmp $(ROOT)/root $(ROOT)/home/user $(ROOT)/var/empty
 	for d in bin sbin libexec; do mkdir -p $(ROOT)/usr && ln -sfn ../bin $(ROOT)/usr/$$d; done
 	rm -rf $(ROOT)/var/run && ln -s ../run $(ROOT)/var/run
