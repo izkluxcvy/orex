@@ -16,6 +16,7 @@ $(SUBDIRS):
 
 bin examples: libc compat
 contrib: libc compat
+bin: libc compat contrib
 distrib: bin examples contrib
 
 disk: all

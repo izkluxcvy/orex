@@ -5,7 +5,7 @@ O      := $(OBJDIR)/contrib
 CFLAGS := $(filter-out -std=c23,$(COMPAT_CFLAGS)) -std=gnu17 -w -Ilibz
 
 PORTS        := sed grep find xargs diff patch ed sort pax dd pr compress \
-				awk m4 yacc ctags dc bc make
+				awk m4 yacc ctags dc bc make less vi
 sed_SRCS     := compile.c main.c misc.c process.c
 grep_SRCS    := binary.c file.c grep.c mmfile.c queue.c util.c
 grep_LIBS     = $(LIBZ)
@@ -45,11 +45,39 @@ make_SRCS    := arch.c buf.c cmd_exec.c compat.c cond.c dir.c direxpand.c dump.c
 make_GEN     := varhashconsts.h condhashconsts.h nodehashconsts.h
 make_GEN_C   :=
 make_CFLAGS  := -Imake/lst.lib -DMAKE_BSIZE=256 -DDEFMAXJOBS=4
+less_SRCS    := main.c screen.c brac.c ch.c charset.c cmdbuf.c command.c cvt.c decode.c edit.c \
+                filename.c forwback.c ifile.c input.c jump.c line.c linenum.c lsystem.c mark.c \
+                optfunc.c option.c opttbl.c os.c output.c pattern.c position.c prompt.c search.c \
+                signal.c tags.c ttyin.c version.c
+less_CFLAGS   = $(CURSES_INC) -DSYSDIR=\"/etc\" -DHELPDIR=\"/usr/share/misc\"
+less_LIBS     = $(CURSES)
+LESS_HELP    := $(ROOT)/usr/share/misc/less.hlp
+VI_FILES     := $(shell sed -n '/^SRCS=/,/^$$/p' vi/build/Makefile | sed 's/SRCS=//; s/\\//')
+vi_SRCS      := $(foreach f,$(VI_FILES),$(patsubst vi/%,%,$(firstword $(wildcard \
+                vi/vi/$(f) vi/ex/$(f) vi/cl/$(f) vi/common/$(f)))))
+vi_GEN       := options_def.h ex_def.h
+vi_CFLAGS     = -Ivi/build -Ivi/include $(CURSES_INC)
+vi_LIBS       = $(CURSES)
 LINKS        := egrep:grep fgrep:grep tar:pax cpio:pax uncompress:compress zcat:compress \
-                gzip:compress gunzip:compress gzcat:compress
+				gzip:compress gunzip:compress gzcat:compress more:less ex:vi view:vi
 BINS         := $(PORTS:%=$(ROOT)/bin/%)
 HOSTYACC     := $(BUILD)/host/yacc
 LIBZ_OBJS    := $(patsubst %.c,$(O)/%.o,$(wildcard libz/*.c))
+
+# libcurses
+CURSES_SRC := libcurses
+CURSES_GEN := $(O)/$(CURSES_SRC)
+CURSES_GENERATED := codes.c comp_captab.c comp_userdefs.c expanded.c fallback.c \
+                    lib_gen.c lib_keyname.c names.c unctrl.c
+CURSES_C   := $(shell awk '/^SRCS/,/write_entry.c/' $(CURSES_SRC)/Makefile.openbsd | \
+                sed 's/SRCS+*=//; s/\\//' | tr -s ' \t' '\n' | grep '\.c$$')
+CURSES_OBJS := $(CURSES_C:%.c=$(CURSES_GEN)/obj/%.o)
+CURSES_VPATH := $(CURSES_GEN) $(addprefix $(CURSES_SRC)/,base tinfo tty widechar trace) $(CURSES_SRC)
+CURSES_CFLAGS := $(filter-out -std=c23,$(APP_CFLAGS)) -std=gnu17 -w -I$(CURSES_GEN) -I$(CURSES_SRC) \
+                 -D_XOPEN_SOURCE_EXTENDED -DNDEBUG
+CURSES_CPP := $(CC) -target $(ARCH)-elf $(LIBC_INC) -E -P -I$(CURSES_GEN) -I$(CURSES_SRC) \
+              -D_XOPEN_SOURCE_EXTENDED -DNDEBUG
+TERMINFO := $(ROOT)/usr/share/terminfo/o/orex
 
 .PHONY: all links
 
@@ -116,6 +144,61 @@ $(BC_LIBRARY): bc/bc.library
 	mkdir -p $(dir $@)
 	cp $< $@
 all: $(BC_LIBRARY)
+
+$(LESS_HELP): less/less.hlp
+	mkdir -p $(dir $@)
+	cp $< $@
+$(O)/vi/options_def.h: vi/common/options.awk vi/common/options.c
+	mkdir -p $(dir $@)
+	awk -f $^ > $@
+$(O)/vi/ex_def.h: vi/ex/ex.awk vi/ex/ex_cmd.c
+	mkdir -p $(dir $@)
+	awk -f $^ > $@
+
+$(CURSES_GEN)/keys.list: $(CURSES_SRC)/tinfo/MKkeys_list.sh $(CURSES_SRC)/Caps
+	mkdir -p $(CURSES_GEN)/obj
+	sh $< $(CURSES_SRC)/Caps | LC_ALL=C sort > $@
+$(CURSES_GEN)/make_hash: $(CURSES_SRC)/tinfo/make_hash.c $(CURSES_GEN)/keys.list
+	cc -I$(CURSES_GEN) -I$(CURSES_SRC) -DMAIN_PROGRAM -o $@ $<
+$(CURSES_GEN)/make_keys: $(CURSES_SRC)/tinfo/make_keys.c $(CURSES_GEN)/names.c
+	cc -I$(CURSES_GEN) -I$(CURSES_SRC) -o $@ $<
+$(CURSES_GEN)/init_keytry.h: $(CURSES_GEN)/make_keys $(CURSES_GEN)/keys.list
+	cd $(CURSES_GEN) && ./make_keys keys.list > init_keytry.h
+$(CURSES_GEN)/names.c: $(CURSES_SRC)/tinfo/MKnames.awk $(CURSES_GEN)/keys.list
+	awk -f $< bigstrings=1 $(CURSES_SRC)/Caps $(CURSES_SRC)/Caps-ncurses > $@
+$(CURSES_GEN)/codes.c: $(CURSES_SRC)/tinfo/MKcodes.awk $(CURSES_GEN)/keys.list
+	awk -f $< bigstrings=1 $(CURSES_SRC)/Caps $(CURSES_SRC)/Caps-ncurses > $@
+$(CURSES_GEN)/unctrl.c: $(CURSES_SRC)/base/MKunctrl.awk $(CURSES_GEN)/keys.list
+	echo | awk -f $< bigstrings=1 > $@
+$(CURSES_GEN)/lib_keyname.c: $(CURSES_SRC)/base/MKkeyname.awk $(CURSES_GEN)/keys.list
+	awk -f $< bigstrings=1 $(CURSES_GEN)/keys.list > $@
+$(CURSES_GEN)/fallback.c: $(CURSES_SRC)/tinfo/MKfallback.sh $(CURSES_GEN)/keys.list
+	sh $< /usr/share/terminfo none > $@
+$(CURSES_GEN)/comp_userdefs.c: $(CURSES_SRC)/tinfo/MKuserdefs.sh $(CURSES_GEN)/make_hash
+	cd $(CURSES_GEN) && sh $(abspath $<) awk 1 $(abspath $(CURSES_SRC))/Caps $(abspath $(CURSES_SRC))/Caps-ncurses > comp_userdefs.c
+$(CURSES_GEN)/comp_captab.c: $(CURSES_SRC)/tinfo/MKcaptab.sh $(CURSES_GEN)/make_hash
+	cd $(CURSES_GEN) && sh $(abspath $<) awk 1 $(abspath $(CURSES_SRC))/tinfo/MKcaptab.awk \
+		$(abspath $(CURSES_SRC))/Caps $(abspath $(CURSES_SRC))/Caps-ncurses > comp_captab.c
+$(CURSES_GEN)/expanded.c: $(CURSES_SRC)/tty/MKexpanded.sh $(CURSES_GEN)/init_keytry.h
+	sh $< "$(CURSES_CPP)" > $@
+$(CURSES_GEN)/lib_gen.c: $(CURSES_SRC)/base/MKlib_gen.sh $(CURSES_GEN)/init_keytry.h
+	sh $< "$(CURSES_CPP)" awk generated < $(CURSES_SRC)/curses.h > $@
+
+vpath %.c $(CURSES_VPATH)
+$(CURSES_GEN)/obj/%.o: %.c $(CURSES_GENERATED:%=$(CURSES_GEN)/%) $(CURSES_GEN)/init_keytry.h
+	$(CC) $(CURSES_CFLAGS) -c $< -o $@
+
+OBJS += $(CURSES_OBJS)
+$(CURSES): $(CURSES_OBJS)
+	rm -f $@
+	$(AR) rcs $@ $^
+
+$(TERMINFO): terminfo/orex.ti terminfo/common.ti
+	mkdir -p $(ROOT)/usr/share/terminfo
+	tic -x -o $(ROOT)/usr/share/terminfo terminfo/common.ti
+	tic -o $(ROOT)/usr/share/terminfo terminfo/orex.ti
+
+all: $(TERMINFO) $(LESS_HELP)
 
 links: $(BINS)
 	for l in $(LINKS); do ln -f $(ROOT)/bin/$${l#*:} $(ROOT)/bin/$${l%:*}; done

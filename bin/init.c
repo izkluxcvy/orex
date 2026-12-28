@@ -238,6 +238,8 @@ int main(int argc, char *argv[]) {
         sigaddset(&held, sigs[i]);
     }
     sigprocmask(SIG_BLOCK, &held, &orig);
+    mkdir("/tmp/vi.recover", 01777);
+    chmod("/tmp/vi.recover", 01777);
     fflush(stdout);
 
     // Clear utmpx

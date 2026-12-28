@@ -16,12 +16,15 @@ SSP := -fstack-protector-strong
 APP_CFLAGS := $(BASE_CFLAGS) $(LIBC_INC) $(SSP)
 UTIL_CFLAGS := $(BASE_CFLAGS) $(COMPAT_INC) $(SSP)
 
+CURSES_INC := -isystem $(BASEDIR)/contrib/libcurses
+
 LDFLAGS := -T $(BASEDIR)/user.ld -static -nostdlib
 
 CRT1 := $(OBJDIR)/libc/crt/crt1.o
 LIBC := $(OBJDIR)/libc/libc.a
 COMPAT := $(OBJDIR)/compat/libcompat.a
 LIBZ := $(OBJDIR)/contrib/libz/libz.a
+CURSES := $(OBJDIR)/contrib/libcurses/libcurses.a
 
 ROOT := $(BUILD)/root
 
