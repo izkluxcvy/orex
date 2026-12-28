@@ -73,7 +73,16 @@ static void motd(const struct passwd *pw) {
     }
 }
 
+static void own_terminal(uid_t uid, mode_t mode) {
+    struct group *tty = getgrnam("tty");
+    if (fchown(STDIN_FILENO, uid, tty ? tty->gr_gid : (gid_t)-1) == 0) {
+        fchmod(STDIN_FILENO, mode);
+    }
+}
+
 [[noreturn]] static void start(const struct passwd *pw, bool keep_env) {
+    own_terminal(pw->pw_uid, 0620);
+
     // Become the user
     if (initgroups(pw->pw_name, pw->pw_gid) != 0 || setgid(pw->pw_gid) != 0 ||
         setuid(pw->pw_uid) != 0) {
@@ -154,6 +163,8 @@ int main(int argc, char *argv[]) {
         record(pw);
         start(pw, keep_env);
     }
+
+    own_terminal(0, 0600);
 
     // Read username
     char name[64] = "";

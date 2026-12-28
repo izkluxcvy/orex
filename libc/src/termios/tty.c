@@ -76,3 +76,39 @@ int getentropy(void *buf, size_t n) {
     } while (r == -EINTR);
     return r == (long)n ? 0 : (int)__syscall_ret(r < 0 ? r : -EIO);
 }
+
+int posix_openpt(int flags) {
+    if (flags & ~(O_RDWR | O_NOCTTY | O_CLOEXEC)) {
+        errno = EINVAL;
+        return -1;
+    }
+    return open("/dev/ptmx", flags);
+}
+
+int grantpt(int fd) {
+    int n;
+    return ioctl(fd, TIOCGPTN, &n) ? (errno = EINVAL, -1) : 0;
+}
+
+int unlockpt(int fd) {
+    int unlock = 0;
+    return ioctl(fd, TIOCSPTLCK, &unlock);
+}
+
+int ptsname_r(int fd, char *buf, size_t size) {
+    int n;
+    if (ioctl(fd, TIOCGPTN, &n) != 0) {
+        return errno == ENOTTY ? ENOTTY : errno;
+    }
+    return snprintf(buf, size, "/dev/pts/%d", n) < (int)size ? 0 : ERANGE;
+}
+
+char *ptsname(int fd) {
+    static char buf[32];
+    int err = ptsname_r(fd, buf, sizeof(buf));
+    if (err) {
+        errno = err;
+        return NULL;
+    }
+    return buf;
+}

@@ -411,6 +411,12 @@ static int pgrp_has_stopped(pid_t pgid);
 
 #define ORPHAN_CHECKS 64
 
+// Whether an exit may orphan g: someone is stopped in it, and it is not
+// orphaned yet.
+static int may_orphan(pid_t g) {
+    return g && pgrp_has_stopped(g) && !pgrp_orphaned_locked(g);
+}
+
 static void child_info(struct proc *c, struct siginfo *info) {
     int killed = (c->status & 0x7f) != 0;
     *info = (struct siginfo){.si_signo = SIGCHLD,
@@ -485,11 +491,16 @@ void proc_thread_exit(int status) {
 
     spin_lock_irqsave(&sched_lock);
 
-    pid_t groups[ORPHAN_CHECKS] = {p->pgid};
-    int ngroups = 1;
+    pid_t groups[ORPHAN_CHECKS];
+    int ngroups = 0;
+    if (may_orphan(p->pgid)) {
+        groups[ngroups++] = p->pgid;
+    }
     for (struct proc *c = p->children; c && ngroups < ORPHAN_CHECKS;
          c = c->sibling) {
-        groups[ngroups++] = c->pgid;
+        if (may_orphan(c->pgid)) {
+            groups[ngroups++] = c->pgid;
+        }
     }
     if (p->pid == p->sid) {
         tty_session_ended_locked(p);
@@ -512,7 +523,7 @@ void proc_thread_exit(int status) {
 
     for (int i = 0; i < ngroups; i++) {
         pid_t g = groups[i];
-        if (g && pgrp_orphaned_locked(g) && pgrp_has_stopped(g)) {
+        if (pgrp_orphaned_locked(g) && pgrp_has_stopped(g)) {
             signal_group_locked(g, SIGHUP);
             signal_group_locked(g, SIGCONT);
         }

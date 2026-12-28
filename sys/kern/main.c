@@ -100,6 +100,9 @@ void kern_main(struct boot_info *boot_info) {
     if (err) {
         printf("main: cannot mount devfs on /dev: %d\n", err);
     }
+    if ((err = vfs_mount("/dev/shm", tmpfs_create(01777))) != 0) {
+        printf("main: cannot mount tmpfs on /dev/shm: %d\n", err);
+    }
     if ((err = vfs_mount("/proc", procfs_create())) != 0) {
         printf("main: cannot mount procfs on /proc: %d\n", err);
     }

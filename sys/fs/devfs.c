@@ -10,20 +10,28 @@
 #include <memcpy.h>
 #include <memset.h>
 #include <proc.h>
+#include <pty.h>
 #include <random.h>
 #include <tty.h>
 #include <uaccess.h>
 #include <vfs.h>
 
 #define ROOT_INO 1
+#define PTS_INO  64
+#define SHM_INO  65
+#define PTY_INO  1000
 #define BLK_INO  3000
 
 #define DEV(major, minor) (((uint64_t)(major) << 8) | (minor))
-#define SERIAL_INO        4
-#define FB_INO            5
+#define SERIAL_INO        5
+#define FB_INO            6
 
 static long tty_file_read(struct file *f, void *buf, size_t n) {
-    return tty_read(f->data, buf, n, f->flags & O_NONBLOCK);
+    long r = tty_read(f->data, buf, n, f->flags & O_NONBLOCK);
+    if (r > 0) {
+        tty_used(f);
+    }
+    return r;
 }
 
 static long tty_file_write(struct file *f, const void *buf, size_t n) {
@@ -82,7 +90,11 @@ static int ctty_open(int flags, struct file **out) {
     if (!t) {
         return -ENXIO;
     }
-    return open_tty(t, flags | O_NOCTTY, out);
+    if (t == tty_fb() || t == tty_serial()) {
+        return open_tty(t, flags | O_NOCTTY, out);
+    } else {
+        return pty_open_slave(t->index, flags | O_NOCTTY, out);
+    }
 }
 
 static long null_read(struct file *f, void *buf, size_t n) {
@@ -202,6 +214,7 @@ struct device {
 static const struct device devices[] = {
     {"console", S_IFCHR | 0620, 5, DEV(5, 1), console_open},
     {"tty", S_IFCHR | 0666, 5, DEV(5, 0), ctty_open},
+    {"ptmx", S_IFCHR | 0666, 5, DEV(5, 2), pty_open_master},
     {"ttyS0", S_IFCHR | 0620, 5, DEV(4, 64), serial_open},
     {"tty0", S_IFCHR | 0620, 5, DEV(4, 0), fb_open},
     {"null", S_IFCHR | 0666, 0, DEV(1, 3), null_open},
@@ -212,6 +225,11 @@ static const struct device devices[] = {
 };
 
 #define NDEV (sizeof(devices) / sizeof(devices[0]))
+
+static struct {
+    bool set;
+    uint32_t mode, uid, gid;
+} changed[NDEV];
 
 static const struct device *dev_of(uint64_t ino) {
     return ino >= 2 && ino - 2 < NDEV ? &devices[ino - 2] : nullptr;
@@ -231,7 +249,28 @@ static int devfs_lookup(struct vnode *dir, const char *name, size_t len,
         *ino = ROOT_INO;
         return 0;
     }
-    (void)dir;
+    if (dir->ino == PTS_INO) {
+        int n = 0;
+        for (size_t i = 0; i < len; i++) {
+            if (name[i] < '0' || name[i] > '9' || n > PTY_MAX) {
+                return -ENOENT;
+            }
+            n = n * 10 + (name[i] - '0');
+        }
+        if (!len || !pty_exists(n)) {
+            return -ENOENT;
+        }
+        *ino = PTY_INO + (uint64_t)n;
+        return 0;
+    }
+    if (len == 3 && memcmp(name, "pts", 3) == 0) {
+        *ino = PTS_INO;
+        return 0;
+    }
+    if (len == 3 && memcmp(name, "shm", 3) == 0 && dir->ino == ROOT_INO) {
+        *ino = SHM_INO;
+        return 0;
+    }
     for (size_t i = 0; i < NDEV; i++) {
         if (length(devices[i].name) == len &&
             memcmp(devices[i].name, name, len) == 0) {
@@ -263,15 +302,44 @@ static int devfs_readdir(struct vnode *dir, uint64_t *pos,
         (*pos)++;
         return 1;
     }
+    if (dir->ino == PTS_INO) {
+        for (uint64_t i = *pos - 2; i < PTY_MAX; i++) {
+            if (pty_exists(i)) {
+                out->ino = PTY_INO + i;
+                out->type = DT_CHR;
+                char num[4];
+                char *p = num + sizeof(num);
+                *--p = 0;
+                for (uint64_t v = i;; v /= 10) {
+                    *--p = '0' + v % 10;
+                    if (v < 10) {
+                        break;
+                    }
+                }
+                set_name(out, p);
+                *pos = i + 3;
+                return 1;
+            }
+        }
+        return 0;
+    }
     uint64_t i = *pos - 2;
     if (i < NDEV) {
         out->ino = i + 2;
         out->type = DT_CHR;
         set_name(out, devices[i].name);
-    } else if (blk_at((int)(i - NDEV))) {
-        out->ino = BLK_INO + (i - NDEV);
+    } else if (i == NDEV) {
+        out->ino = PTS_INO;
+        out->type = DT_DIR;
+        set_name(out, "pts");
+    } else if (i == NDEV + 1) {
+        out->ino = SHM_INO;
+        out->type = DT_DIR;
+        set_name(out, "shm");
+    } else if (blk_at((int)(i - NDEV - 2))) {
+        out->ino = BLK_INO + (i - NDEV - 2);
         out->type = DT_BLK;
-        set_name(out, blk_at((int)(i - NDEV))->name);
+        set_name(out, blk_at((int)(i - NDEV - 2))->name);
     } else {
         return 0;
     }
@@ -285,11 +353,26 @@ static int devfs_vget(struct fs *fs, uint64_t ino, struct vnode *vn) {
     (void)fs;
     vn->atime = vn->mtime = vn->ctime = booted;
     vn->nlink = 1;
-    if (ino == ROOT_INO) {
-        vn->mode = S_IFDIR | 0755;
+    if (ino == ROOT_INO || ino == PTS_INO || ino == SHM_INO) {
+        vn->mode = S_IFDIR | (ino == SHM_INO ? 01777 : 0755);
+        ;
         vn->nlink = 2;
         return 0;
     }
+
+    // Pty slave
+    if (ino >= PTY_INO && ino < PTY_INO + PTY_MAX) {
+        int n = ino - PTY_INO;
+        if (!pty_exists(n)) {
+            return -ENOENT;
+        }
+        uint32_t mode;
+        pty_attr(n, &mode, &vn->uid, &vn->gid);
+        vn->mode = S_IFCHR | mode;
+        vn->rdev = DEV(136, n);
+        return 0;
+    }
+
     if (ino >= BLK_INO && blk_at((int)(ino - BLK_INO))) {
         struct blkdev *b = blk_at((int)(ino - BLK_INO));
         vn->mode = S_IFBLK | 0600;
@@ -304,6 +387,11 @@ static int devfs_vget(struct fs *fs, uint64_t ino, struct vnode *vn) {
     vn->mode = d->mode;
     vn->gid = d->gid;
     vn->rdev = d->rdev;
+    if (changed[d - devices].set) {
+        vn->mode = (d->mode & S_IFMT) | changed[d - devices].mode;
+        vn->uid = changed[d - devices].uid;
+        vn->gid = changed[d - devices].gid;
+    }
     return 0;
 }
 
@@ -317,19 +405,24 @@ struct blkdev *devfs_blkdev(struct vnode *vn) {
 
 int devfs_open(struct vnode *vn, int flags, struct file **out) {
     int err;
-    const struct device *d = dev_of(vn->ino);
-    if (vn->ino >= BLK_INO) {
+    if (vn->ino >= PTY_INO && vn->ino < PTY_INO + PTY_MAX) {
+        err = pty_open_slave(vn->ino - PTY_INO, flags, out);
+    } else if (vn->ino >= BLK_INO) {
         struct blkdev *b = blk_at((int)(vn->ino - BLK_INO));
         err = b ? blk_open(b, flags, out) : -ENOENT;
     } else {
+        const struct device *d = dev_of(vn->ino);
         err = d ? d->open(flags, out) : -ENOENT;
     }
     if (err) {
         return err;
     }
     uint64_t real = vn->ino;
-    if (d && d->open == ctty_open) {
-        real = curproc()->ctty == tty_fb() ? FB_INO : SERIAL_INO;
+    if (dev_of(vn->ino) && dev_of(vn->ino)->open == ctty_open) {
+        struct tty *t = curproc()->ctty;
+        real = t == tty_fb()       ? FB_INO
+               : t == tty_serial() ? SERIAL_INO
+                                   : PTY_INO + (uint64_t)t->index;
     }
     if (real == vn->ino) {
         (*out)->vnode = vnode_ref(vn);
@@ -339,9 +432,28 @@ int devfs_open(struct vnode *vn, int flags, struct file **out) {
     return 0;
 }
 
+static int devfs_setattr(struct vnode *vn) {
+    if (vn->ino >= PTY_INO && vn->ino < PTY_INO + PTY_MAX) {
+        pty_set_attr(vn->ino - PTY_INO, vn->mode & 07777, vn->uid, vn->gid);
+        return 0;
+    }
+    const struct device *d = dev_of(vn->ino);
+    if (d) {
+        changed[d - devices].set = true;
+        changed[d - devices].mode = vn->mode & 07777;
+        changed[d - devices].uid = vn->uid;
+        changed[d - devices].gid = vn->gid;
+        return 0;
+    }
+    vn->uid = vn->gid = 0;
+    devfs_vget(vn->fs, vn->ino, vn);
+    return -EPERM;
+}
+
 static const struct vnode_ops devfs_vops = {
     .lookup = devfs_lookup,
     .readdir = devfs_readdir,
+    .setattr = devfs_setattr,
 };
 
 static void devfs_usage(struct fs *fs, struct fs_usage *u) {

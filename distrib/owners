@@ -1,3 +1,4 @@
 # Who owns what in the root, for the initramfs and the disk alike: path uid gid.
 # Everything not listed is root's.
-home/user 1000 1000
+home/user   1000    1000
+bin/write   0       5

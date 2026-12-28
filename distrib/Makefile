@@ -13,6 +13,7 @@ ROOTFS_BLOCK = 1024
 
 STATIC := $(shell find ../etc -type f)
 BUILT := $(shell find $(ROOT)/bin -type f)
+SETGID_BINS := write
 SETUID_BINS := newgrp passwd su
 
 .PHONY: all
@@ -26,7 +27,7 @@ $(TARGET): owners mkcpio.py $(STATIC) $(BUILT)
 	find $(ROOT) -type d -exec chmod 0755 {} +
 	find $(ROOT) -type f -exec chmod 0644 {} +
 	chmod 0755 $(ROOT)/bin/*
-	cd $(ROOT)/bin && chmod 4755 $(SETUID_BINS)
+	cd $(ROOT)/bin && chmod 4755 $(SETUID_BINS) && chmod 2755 $(SETGID_BINS)
 	chmod 0600 $(ROOT)/etc/shadow
 	chmod 1777 $(ROOT)/tmp
 	chmod 0700 $(ROOT)/root
