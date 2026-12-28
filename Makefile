@@ -1,7 +1,7 @@
 BASEDIR := .
 include common.mk
 
-SUBDIRS := stand sys libc compat bin examples distrib
+SUBDIRS := stand sys libc compat contrib bin examples distrib
 
 DISK := $(BINDIR)/disk.img
 MKDISK := python3 stand/tools/mkdisk.py
@@ -15,7 +15,8 @@ $(SUBDIRS):
 	$(MAKE) -C $@
 
 bin examples: libc compat
-distrib: bin examples
+contrib: libc compat
+distrib: bin examples contrib
 
 disk: all
 	test -f $(BINDIR)/cmdline.txt || echo "console=console" > $(BINDIR)/cmdline.txt

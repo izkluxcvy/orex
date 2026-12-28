@@ -17,9 +17,9 @@
 #define FADT_FLAGS       112
 #define FADT_RESET_REG   116
 #define FADT_RESET_VALUE 128
-#define FADT_X_DSDT      148
-#define FADT_X_PM1A_CNT  180
-#define FADT_X_PM1B_CNT  192
+#define FADT_X_DSDT      140
+#define FADT_X_PM1A_CNT  172
+#define FADT_X_PM1B_CNT  184
 #define FADT_DSDT        40
 
 #define RESET_REG_SUP (1U << 10)

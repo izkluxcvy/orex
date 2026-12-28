@@ -23,6 +23,7 @@ all: $(TARGET) $(ROOTFS)
 $(TARGET): owners mkcpio.py $(STATIC) $(BUILT)
 	cp -r ../etc $(ROOT)
 	mkdir -p $(ROOT)/dev $(ROOT)/mnt $(ROOT)/proc $(ROOT)/run $(ROOT)/tmp $(ROOT)/root $(ROOT)/home/user $(ROOT)/var/empty
+	for d in bin sbin libexec; do mkdir -p $(ROOT)/usr && ln -sfn ../bin $(ROOT)/usr/$$d; done
 	rm -rf $(ROOT)/var/run && ln -s ../run $(ROOT)/var/run
 	find $(ROOT) -type d -exec chmod 0755 {} +
 	find $(ROOT) -type f -exec chmod 0644 {} +

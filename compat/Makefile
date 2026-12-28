@@ -10,6 +10,7 @@ OBJS := $(SRCS:%.c=$(O)/%.o)
 
 all: $(COMPAT)
 
+$(filter $(O)/src/db/%,$(OBJS)): CFLAGS := -Isrc/db/hidden $(CFLAGS)
 $(O)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c -o $@ $<
