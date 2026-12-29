@@ -38,7 +38,7 @@ static long get_path(long dirfd, const char *upath, struct upath *u) {
     if (!(u->path = kmalloc(PATH_MAX))) {
         return -ENOMEM;
     }
-    long len = copy_str_from_user(u->path, upath, PATH_MAX);
+    long len = copy_string_from_user(u->path, upath, PATH_MAX);
     if (len < 0) {
         kfree(u->path);
         return len;
@@ -650,7 +650,7 @@ static long do_execve(long dirfd, const char *upath, const char *const *uargv,
     if (!path) {
         return -ENOMEM;
     }
-    long err = copy_str_from_user(path, upath, PATH_MAX);
+    long err = copy_string_from_user(path, upath, PATH_MAX);
     struct vnode *given = nullptr;
     if (err >= 0 && (dirfd != AT_FDCWD || flags)) {
         err = at_vnode(dirfd, upath, flags, &given);

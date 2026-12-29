@@ -267,7 +267,7 @@ void vfs_stat(struct vnode *vn, struct stat *st);
 
 struct file *vfs_console();
 
-struct file *file_new(const struct file_ops *ops, int flags, void *data);
+struct file *file_create(const struct file_ops *ops, int flags, void *data);
 struct file *file_ref(struct file *f);
 void file_unref(struct file *f);
 

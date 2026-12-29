@@ -4,7 +4,7 @@
 #include <syscall.h>
 
 int fchownat(int dirfd, const char *path, uid_t uid, gid_t gid, int flags) {
-    return (int)__syscall_ret(
+    return (int)__check_syscall(
         __syscall5(SYS_fchownat, dirfd, (long)path, uid, gid, flags));
 }
 
@@ -17,5 +17,5 @@ int lchown(const char *path, uid_t uid, gid_t gid) {
 }
 
 int fchown(int fd, uid_t uid, gid_t gid) {
-    return (int)__syscall_ret(__syscall3(SYS_fchown, fd, uid, gid));
+    return (int)__check_syscall(__syscall3(SYS_fchown, fd, uid, gid));
 }

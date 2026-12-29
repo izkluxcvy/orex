@@ -5,10 +5,10 @@
 
 int fchmodat(int dirfd, const char *path, mode_t mode, int flags) {
     if (flags) {
-        return (int)__syscall_ret(
+        return (int)__check_syscall(
             __syscall4(SYS_fchmodat2, dirfd, (long)path, mode, flags));
     }
-    return (int)__syscall_ret(
+    return (int)__check_syscall(
         __syscall3(SYS_fchmodat, dirfd, (long)path, mode));
 }
 
@@ -17,5 +17,5 @@ int chmod(const char *path, mode_t mode) {
 }
 
 int fchmod(int fd, mode_t mode) {
-    return (int)__syscall_ret(__syscall2(SYS_fchmod, fd, mode));
+    return (int)__check_syscall(__syscall2(SYS_fchmod, fd, mode));
 }

@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <kbuf.h>
 #include <kmalloc.h>
+#include <kstring.h>
 #include <ktime.h>
 #include <memcmp.h>
 #include <memcpy.h>
@@ -23,438 +24,513 @@
 #include "../mm/pmm.h"
 #include "pmap.h"
 
+// /proc: a directory for each process, and what the system has, as text made at
+// each read.
+
+#define COUNT(array) (sizeof(array) / sizeof *(array))
+
+// --- the inode numbers -------------------------------------------------------
+
+// A file's number says what it is. Below 16, one of these:
 enum {
     ROOT_INO = 1,
     MOUNTS_INO,
+    MEMINFO_INO,
+    CMDLINE_INO,
+    PARTITIONS_INO,
+    SELF_INO,
+    SYSRQ_INO,
     SYSVIPC_INO,
     SHM_INO,
     SEM_INO,
     MSG_INO,
-    SELF_INO,
-    MEMINFO_INO,
     NET_INO,
-    NETDEV_INO,
-    NETROUTE_INO,
-    NETARP_INO,
-    CMDLINE_INO,
-    PARTS_INO,
-    SYSRQ_INO
 };
-enum { P_DIR, P_STATUS, P_CMDLINE, P_FDS };
-#define PID_INO(pid, kind) (((uint64_t)(pid) << 4) | (kind))
-#define FILE_MAX           16384
 
-static const char *const pid_files[] = {
-    [P_STATUS] = "status", [P_CMDLINE] = "cmdline", [P_FDS] = "fds"};
-static const char *const ipc_files[] = {"shm", "sem", "msg"};
-static const char *const net_files[] = {"dev", "route", "arp"}; // NETDEV_INO on
+// Then the processes: 16 times the process ID, and one of these.
+enum process_file { PROCESS_DIR, STATUS_FILE, CMDLINE_FILE, FDS_FILE };
+#define FIRST_PROCESS_INO 16
 
-static size_t length(const char *s) {
-    size_t n = 0;
-    while (s[n]) {
-        n++;
+// Then the files of /proc/net, past any process's.
+#define FIRST_NET_INO (1ull << 40)
+
+static uint64_t make_process_ino(pid_t pid, enum process_file file) {
+    return (uint64_t)pid * 16 + file;
+}
+static pid_t get_pid(uint64_t ino) { return ino / 16; }
+static enum process_file get_process_file(uint64_t ino) { return ino % 16; }
+
+static bool is_process_ino(uint64_t ino) {
+    return ino >= FIRST_PROCESS_INO && ino < FIRST_NET_INO;
+}
+
+// --- the directories ---------------------------------------------------------
+
+struct entry {
+    const char *name;
+    uint64_t ino;
+    uint8_t type;
+};
+
+static const struct entry root_entries[] = {
+    {"mounts", MOUNTS_INO, DT_REG},
+    {"sysvipc", SYSVIPC_INO, DT_DIR},
+    {"self", SELF_INO, DT_LNK},
+    {"meminfo", MEMINFO_INO, DT_REG},
+    {"net", NET_INO, DT_DIR},
+    {"cmdline", CMDLINE_INO, DT_REG},
+    {"partitions", PARTITIONS_INO, DT_REG},
+    {"sysrq-trigger", SYSRQ_INO, DT_CHR},
+};
+
+// Their numbers are added to the directory's.
+static const struct entry process_entries[] = {
+    {"status", STATUS_FILE, DT_REG},
+    {"cmdline", CMDLINE_FILE, DT_REG},
+    {"fds", FDS_FILE, DT_REG},
+};
+
+static const struct entry sysvipc_entries[] = {
+    {"shm", SHM_INO, DT_REG},
+    {"sem", SEM_INO, DT_REG},
+    {"msg", MSG_INO, DT_REG},
+};
+
+static const struct entry net_entries[] = {
+    {"dev", FIRST_NET_INO, DT_REG},
+    {"route", FIRST_NET_INO + 1, DT_REG},
+    {"arp", FIRST_NET_INO + 2, DT_REG},
+};
+
+// The index-th entry with a fixed name in a directory. False past the last.
+static bool get_entry(uint64_t dir_ino, uint64_t index, struct entry *out) {
+    const struct entry *entries;
+    size_t count;
+    switch (dir_ino) {
+    case ROOT_INO:
+        entries = root_entries, count = COUNT(root_entries);
+        break;
+    case SYSVIPC_INO:
+        entries = sysvipc_entries, count = COUNT(sysvipc_entries);
+        break;
+    case NET_INO:
+        entries = net_entries, count = COUNT(net_entries);
+        break;
+    default:
+        entries = process_entries, count = COUNT(process_entries);
+        break;
     }
-    return n;
+    if (index >= count) {
+        return false;
+    }
+    *out = entries[index];
+    if (is_process_ino(dir_ino)) {
+        out->ino += dir_ino;
+    }
+    return true;
 }
 
 static bool parse_pid(const char *name, size_t len, pid_t *pid) {
-    int64_t v = 0;
+    constexpr int max = 100000000; // times 10 it still fits an int64_t
+    int64_t value = 0;
     for (size_t i = 0; i < len; i++) {
-        if (name[i] < '0' || name[i] > '9' || v > 100'000'000) {
+        if (name[i] < '0' || name[i] > '9' || value > max) {
             return false;
         }
-        v = v * 10 + (name[i] - '0');
+        value = value * 10 + (name[i] - '0');
     }
-    *pid = v;
-    return len > 0 && v > 0;
+    *pid = value;
+    return value > 0;
+}
+
+static bool has_process(pid_t pid) {
+    uint64_t flags = spin_lock_irqsave(&sched_lock);
+    bool found = proc_find_locked(pid) != nullptr;
+    spin_unlock_irqrestore(&sched_lock, flags);
+    return found;
 }
 
 static int procfs_lookup(struct vnode *dir, const char *name, size_t len,
                          uint64_t *ino) {
-    // ..
-    if (len == 2 && name[0] == '.' && name[1] == '.') {
+    // No directory here is deeper than one below /proc
+    if (len == 2 && memcmp(name, "..", 2) == 0) {
         *ino = ROOT_INO;
         return 0;
     }
 
-    // In /proc/sysvipc
-    if (dir->ino == SYSVIPC_INO) {
-        for (int k = 0; k < 3; k++) {
-            if (len == 3 && !memcmp(name, ipc_files[k], 3)) {
-                *ino = SHM_INO + (uint64_t)k;
-                return 0;
-            }
-        }
-        return -ENOENT;
-    }
-
-    // In /proc/net
-    if (dir->ino == NET_INO) {
-        for (int k = 0; k < 3; k++) {
-            if (len == length(net_files[k]) &&
-                !memcmp(name, net_files[k], len)) {
-                *ino = NETDEV_INO + (uint64_t)k;
-                return 0;
-            }
-        }
-        return -ENOENT;
-    }
-
-    // In /proc/<pid>
-    if (dir->ino != ROOT_INO) {
-        for (int k = P_STATUS; k <= P_FDS; k++) {
-            if (len == length(pid_files[k]) &&
-                !memcmp(name, pid_files[k], len)) {
-                *ino = (dir->ino & ~(uint64_t)15) | (uint64_t)k;
-                return 0;
-            }
-        }
-        return -ENOENT;
-    }
-
-    // In /proc
-    static const struct {
-        const char *name;
-        uint64_t ino;
-    } fixed[] = {{"mounts", MOUNTS_INO},    {"sysvipc", SYSVIPC_INO},
-                 {"self", SELF_INO},        {"meminfo", MEMINFO_INO},
-                 {"net", NET_INO},          {"cmdline", CMDLINE_INO},
-                 {"partitions", PARTS_INO}, {"sysrq-trigger", SYSRQ_INO}};
-    for (size_t i = 0; i < sizeof(fixed) / sizeof(fixed[0]); i++) {
-        if (len == length(fixed[i].name) && !memcmp(name, fixed[i].name, len)) {
-            *ino = fixed[i].ino;
+    // Look among the fixed names
+    struct entry entry;
+    for (uint64_t i = 0; get_entry(dir->ino, i, &entry); i++) {
+        if (strlen(entry.name) == len && memcmp(entry.name, name, len) == 0) {
+            *ino = entry.ino;
             return 0;
         }
     }
 
-    // Or pid
+    // In /proc, it may be a process
     pid_t pid;
-    if (!parse_pid(name, len, &pid)) {
-        return -ENOENT;
+    if (dir->ino == ROOT_INO && parse_pid(name, len, &pid) &&
+        has_process(pid)) {
+        *ino = make_process_ino(pid, PROCESS_DIR);
+        return 0;
     }
-    uint64_t fl = spin_lock_irqsave(&sched_lock);
-    bool have = proc_find_locked(pid) != nullptr;
-    spin_unlock_irqrestore(&sched_lock, fl);
-    if (!have) {
-        return -ENOENT;
-    }
-    *ino = PID_INO(pid, P_DIR);
-    return 0;
+    return -ENOENT;
 }
 
-static void entry(struct vfs_dirent *out, uint64_t ino, uint8_t type,
-                  const char *name) {
+static void fill_dirent(struct vfs_dirent *out, uint64_t ino, uint8_t type,
+                        const char *name) {
     out->ino = ino;
     out->type = type;
-    memcpy(out->name, name, length(name) + 1);
+    memcpy(out->name, name, strlen(name) + 1);
+}
+
+// The directory of the index-th process in the list. False past the last.
+static bool get_process(uint64_t index, struct vfs_dirent *out) {
+    // Find the process
+    uint64_t flags = spin_lock_irqsave(&sched_lock);
+    const struct proc *proc = proc_list;
+    while (proc && index > 0) {
+        proc = proc->all_next;
+        index--;
+    }
+    pid_t pid = proc ? proc->pid : 0;
+    spin_unlock_irqrestore(&sched_lock, flags);
+    if (pid == 0) {
+        return false;
+    }
+
+    // Its number is the name
+    char name[16];
+    struct kbuf buf = {.text = name, .size = sizeof name};
+    kbuf_printf(&buf, "%d%c", pid, '\0');
+    fill_dirent(out, make_process_ino(pid, PROCESS_DIR), DT_DIR, name);
+    return true;
 }
 
 static int procfs_readdir(struct vnode *dir, uint64_t *pos,
                           struct vfs_dirent *out) {
-    // Give . and .. first
-    if (*pos < 2) {
-        entry(out, *pos == 0 ? dir->ino : ROOT_INO, DT_DIR,
-              *pos == 0 ? "." : "..");
-        (*pos)++;
-        return 1;
-    }
-
-    // Then the directory's own entries
-    uint64_t i = *pos - 2;
-    if (dir->ino == SYSVIPC_INO) {
-        if (i >= 3) {
-            return 0;
-        }
-        entry(out, SHM_INO + i, DT_REG, ipc_files[i]);
-    } else if (dir->ino == NET_INO) {
-        if (i >= 3) {
-            return 0;
-        }
-        entry(out, NETDEV_INO + i, DT_REG, net_files[i]);
-    } else if (dir->ino != ROOT_INO) {
-        if (i >= 3) {
-            return 0;
-        }
-        entry(out, (dir->ino & ~(uint64_t)15) | (i + 1), DT_REG,
-              pid_files[i + 1]);
-    } else if (i == 0) {
-        entry(out, MOUNTS_INO, DT_REG, "mounts");
-    } else if (i == 1) {
-        entry(out, SYSVIPC_INO, DT_DIR, "sysvipc");
-    } else if (i == 2) {
-        entry(out, SELF_INO, DT_LNK, "self");
-    } else if (i == 3) {
-        entry(out, MEMINFO_INO, DT_REG, "meminfo");
-    } else if (i == 4) {
-        entry(out, NET_INO, DT_DIR, "net");
-    } else if (i == 5) {
-        entry(out, CMDLINE_INO, DT_REG, "cmdline");
-    } else if (i == 6) {
-        entry(out, PARTS_INO, DT_REG, "partitions");
-    } else if (i == 7) {
-        entry(out, SYSRQ_INO, DT_CHR, "sysrq-trigger");
-    } else { // the processes, the (i-8)th of the list
-        uint64_t fl = spin_lock_irqsave(&sched_lock);
-        struct proc *p = proc_list;
-        for (uint64_t k = 8; p && k < i; k++) {
-            p = p->all_next;
-        }
-        pid_t pid = p ? p->pid : 0;
-        spin_unlock_irqrestore(&sched_lock, fl);
-        if (!p) {
-            return 0;
-        }
-        char num[16], *s = num + sizeof num;
-        *--s = 0;
-        for (pid_t v = pid;; v /= 10) {
-            *--s = '0' + v % 10;
-            if (v < 10) {
-                break;
-            }
-        }
-        entry(out, PID_INO(pid, P_DIR), DT_DIR, s);
+    // . and .. come first, then the fixed names, and in /proc the processes
+    struct entry entry;
+    if (*pos == 0) {
+        fill_dirent(out, dir->ino, DT_DIR, ".");
+    } else if (*pos == 1) {
+        fill_dirent(out, ROOT_INO, DT_DIR, "..");
+    } else if (get_entry(dir->ino, *pos - 2, &entry)) {
+        fill_dirent(out, entry.ino, entry.type, entry.name);
+    } else if (dir->ino != ROOT_INO ||
+               !get_process(*pos - 2 - COUNT(root_entries), out)) {
+        return 0;
     }
     (*pos)++;
     return 1;
 }
 
-static char state_of(const struct proc *p) {
-    if (p->state == PROC_ZOMBIE) {
+// --- a process's files: sched_lock is held -----------------------------------
+
+static bool is_running(const struct thread *thread) {
+    return thread->state == THREAD_RUNNING || thread->state == THREAD_READY;
+}
+
+static char get_state_letter(const struct proc *proc) {
+    if (proc->state == PROC_ZOMBIE) {
         return 'Z';
     }
-    if (p->stopped) {
+    if (proc->stopped) {
         return 'T';
     }
-    for (const struct thread *t = p->threads; t; t = t->proc_next) {
-        if (t->state == THREAD_RUNNING || t->state == THREAD_READY) {
+    for (const struct thread *thread = proc->threads; thread;
+         thread = thread->proc_next) {
+        if (is_running(thread)) {
             return 'R';
         }
     }
     return 'S';
 }
 
-static void report_status(struct kbuf *b, const struct proc *p) {
-    // Write the names and numbers
-    kb_puts(b, "name "), kb_text(b, p->name, ' '), kb_putc(b, '\n');
-    kb_puts(b, "state "), kb_putc(b, state_of(p)), kb_putc(b, '\n');
-    kb_field(b, "pid", p->pid);
-    kb_field(b, "ppid", p->parent ? p->parent->pid : 0);
-    kb_field(b, "pgid", p->pgid);
-    kb_field(b, "sid", p->sid);
-    kb_field(b, "uid", p->cred.ruid), kb_field(b, "euid", p->cred.euid);
-    kb_field(b, "gid", p->cred.rgid), kb_field(b, "egid", p->cred.egid);
-
-    // Write the terminal
-    kb_puts(b, "tty ");
-    if (!p->ctty) {
-        kb_putc(b, '-');
-    } else if (p->ctty == tty_fb()) {
-        kb_puts(b, "console");
-    } else if (p->ctty == tty_serial()) {
-        kb_puts(b, "ttyS0");
+static void write_terminal(struct kbuf *buf, const struct tty *tty) {
+    if (!tty) {
+        kbuf_printf(buf, "tty -\n");
+    } else if (tty == tty_fb()) {
+        kbuf_printf(buf, "tty console\n");
+    } else if (tty == tty_serial()) {
+        kbuf_printf(buf, "tty ttyS0\n");
     } else {
-        kb_puts(b, "pts/"), kb_num(b, p->ctty->index);
-    }
-    kb_putc(b, '\n');
-
-    // Write the times and sizes
-    kb_field(b, "nice", p->nice);
-    kb_field(b, "threads", p->nthreads);
-    kb_field(b, "cpu_ms", time_proc_cpu(p) / 1000000);
-    kb_field(b, "start", p->start_time);
-    uint64_t vsize = 0;
-    for (const struct vm_area *a = p->vm ? p->vm->areas : nullptr; a;
-         a = a->next) {
-        vsize += a->end - a->start;
-    }
-    kb_field(b, "vsize", vsize);
-    kb_field(b, "rss", p->vm ? p->vm->pmap->resident * (int64_t)PAGE_SIZE : 0);
-    // Each thread: its id, R running, r ready, S asleep, and where it sleeps.
-    for (const struct thread *t = p->threads; t; t = t->proc_next) {
-        kb_puts(b, "thread "), kb_unum(b, t->utid), kb_putc(b, ' ');
-        kb_putc(b, t->state == THREAD_RUNNING ? 'R'
-                   : t->state == THREAD_READY ? 'r'
-                                              : 'S');
-        kb_puts(b, " "), kb_hex(b, t->wchan);
-        kb_puts(b, " "), kb_hex(b, t->sig.pending), kb_puts(b, " "),
-            kb_hex(b, t->sig.blocked);
-        kb_putc(b, '\n');
+        kbuf_printf(buf, "tty pts/%d\n", tty->index);
     }
 }
 
-static void report_fds(struct kbuf *b, struct proc *p) {
-    // List each descriptor's device and inode
-    uint64_t fl =
-        spin_lock_irqsave(&p->files_lock); // as close and chdir change them
+static const struct vm_area *get_first_area(const struct proc *proc) {
+    return proc->vm ? proc->vm->areas : nullptr;
+}
+
+static void write_memory(struct kbuf *buf, const struct proc *proc) {
+    uint64_t reserved = 0;
+    for (const struct vm_area *area = get_first_area(proc); area;
+         area = area->next) {
+        reserved += area->end - area->start;
+    }
+    uint64_t resident = proc->vm ? proc->vm->pmap->resident * PAGE_SIZE : 0;
+    kbuf_printf(buf, "vsize %lu\nrss %lu\n", reserved, resident);
+}
+
+// Its number, its state (R running, r waiting for a CPU, S asleep), where it
+// sleeps, and its signals: pending and blocked.
+static void write_thread(struct kbuf *buf, const struct thread *thread) {
+    char state = 'S';
+    if (is_running(thread)) {
+        state = thread->state == THREAD_RUNNING ? 'R' : 'r';
+    }
+    kbuf_printf(buf, "thread %d %c %016lx %016lx %016lx\n", thread->utid, state,
+                thread->wchan, thread->sig.pending, thread->sig.blocked);
+}
+
+static void write_status(struct kbuf *buf, const struct proc *proc) {
+    // Say who it is
+    kbuf_printf(buf, "name ");
+    kbuf_put_last(buf, proc->name);
+    kbuf_printf(buf, "\nstate %c\n", get_state_letter(proc));
+    kbuf_printf(buf, "pid %d\n", proc->pid);
+    kbuf_printf(buf, "ppid %d\n", proc->parent ? proc->parent->pid : 0);
+    kbuf_printf(buf, "pgid %d\n", proc->pgid);
+    kbuf_printf(buf, "sid %d\n", proc->sid);
+    kbuf_printf(buf, "uid %u\neuid %u\n", proc->cred.ruid, proc->cred.euid);
+    kbuf_printf(buf, "gid %u\negid %u\n", proc->cred.rgid, proc->cred.egid);
+    write_terminal(buf, proc->ctty);
+
+    // Say what it uses
+    constexpr uint64_t ns_per_ms = 1000000;
+    kbuf_printf(buf, "nice %d\n", proc->nice);
+    kbuf_printf(buf, "threads %d\n", proc->nthreads);
+    kbuf_printf(buf, "cpu_ms %lu\n", time_proc_cpu(proc) / ns_per_ms);
+    kbuf_printf(buf, "start %ld\n", proc->start_time);
+    write_memory(buf, proc);
+    for (const struct thread *thread = proc->threads; thread;
+         thread = thread->proc_next) {
+        write_thread(buf, thread);
+    }
+}
+
+// The device and the inode number, which make a file the only one.
+static void write_file_id(struct kbuf *buf, const struct vnode *vnode) {
+    kbuf_printf(buf, "%u %lu\n", vnode->fs->dev, vnode->ino);
+}
+
+// The files it uses: by its descriptors, as its working directory, and mapped
+// in its memory.
+static void write_fds(struct kbuf *buf, struct proc *proc) {
+    uint64_t flags =
+        spin_lock_irqsave(&proc->files_lock); // against close and chdir
     for (int fd = 0; fd < PROC_FD_MAX; fd++) {
-        const struct file *f = p->fds[fd];
-        if (!f) {
+        const struct file *file = proc->fds[fd];
+        if (!file) {
             continue;
         }
-        kb_num(b, fd), kb_putc(b, ' ');
-        if (f->vnode) {
-            kb_unum(b, f->vnode->fs->dev), kb_putc(b, ' '),
-                kb_unum(b, f->vnode->ino);
+        kbuf_printf(buf, "%d ", fd);
+        if (file->vnode) {
+            write_file_id(buf, file->vnode);
         } else {
-            kb_puts(b, "- -"); // a pipe or a socket: no node to be found by
+            kbuf_printf(buf, "- -\n"); // a pipe or a socket
         }
-        kb_putc(b, '\n');
     }
-
-    // Write the working directory
-    if (p->cwd) {
-        kb_puts(b, "cwd "), kb_unum(b, p->cwd->fs->dev), kb_putc(b, ' '),
-            kb_unum(b, p->cwd->ino);
-        kb_putc(b, '\n');
+    if (proc->cwd) {
+        kbuf_printf(buf, "cwd ");
+        write_file_id(buf, proc->cwd);
     }
-    spin_unlock_irqrestore(&p->files_lock, fl);
+    spin_unlock_irqrestore(&proc->files_lock, flags);
 
-    // List the mapped files
-    for (const struct vm_area *a = p->vm ? p->vm->areas : nullptr; a;
-         a = a->next) {
-        if (a->vn) {
-            kb_puts(b, "map "), kb_unum(b, a->vn->fs->dev), kb_putc(b, ' '),
-                kb_unum(b, a->vn->ino);
-            kb_putc(b, '\n');
+    for (const struct vm_area *area = get_first_area(proc); area;
+         area = area->next) {
+        if (area->vn) {
+            kbuf_printf(buf, "map ");
+            write_file_id(buf, area->vn);
         }
     }
 }
 
-static long procfs_read(struct vnode *vn, void *buf, size_t n, uint64_t off) {
-    // Make a buffer
-    struct kbuf b = {kmalloc(FILE_MAX), 0, FILE_MAX};
-    if (!b.p) {
+static void write_process_file(struct kbuf *buf, uint64_t ino) {
+    uint64_t flags = spin_lock_irqsave(&sched_lock);
+    struct proc *proc = proc_find_locked(get_pid(ino));
+    if (proc) {
+        switch (get_process_file(ino)) {
+        case STATUS_FILE:
+            write_status(buf, proc);
+            break;
+        case FDS_FILE:
+            write_fds(buf, proc);
+            break;
+        case CMDLINE_FILE:
+            for (size_t i = 0; i < proc->cmdline_len; i++) {
+                kbuf_put_char(buf, proc->cmdline[i]);
+            }
+            break;
+        case PROCESS_DIR:
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&sched_lock, flags);
+}
+
+// --- the system's files ------------------------------------------------------
+
+// As Linux has it: a disk and a partition have different major numbers, and
+// blocks are 1 KiB.
+static void write_partitions(struct kbuf *buf) {
+    kbuf_printf(buf, "major minor  #blocks  name\n\n");
+    const struct blkdev *dev;
+    for (int i = 0; (dev = blk_at(i)); i++) {
+        int major = dev->whole ? 259 : 254;
+        kbuf_printf(buf, "%d %d %lu %s\n", major, i, dev->sectors / 2,
+                    dev->name);
+    }
+}
+
+static void write_meminfo(struct kbuf *buf) {
+    constexpr uint64_t page_kib = PAGE_SIZE / 1024;
+    uint64_t cache = blk_cache_bytes() / 1024;
+    kbuf_printf(buf, "total %lu\n", pmm_total_pages() * page_kib);
+    kbuf_printf(buf, "free %lu\n", pmm_free_pages() * page_kib);
+    kbuf_printf(buf, "cache %lu\n", cache);
+}
+
+static void write_file(struct kbuf *buf, uint64_t ino) {
+    if (is_process_ino(ino)) {
+        write_process_file(buf, ino);
+        return;
+    }
+    if (ino >= FIRST_NET_INO) {
+        return;
+    }
+    switch (ino) {
+    case MOUNTS_INO:
+        vfs_report_mounts(buf);
+        break;
+    case MEMINFO_INO:
+        write_meminfo(buf);
+        break;
+    case CMDLINE_INO:
+        kbuf_printf(buf, "%s\n", cmdline());
+        break;
+    case PARTITIONS_INO:
+        write_partitions(buf);
+        break;
+    }
+}
+
+static long procfs_read(struct vnode *vnode, void *dest, size_t size,
+                        uint64_t offset) {
+    // Make the whole file
+    constexpr size_t max_file_size = 16384;
+    struct kbuf buf = {.text = kmalloc(max_file_size), .size = max_file_size};
+    if (!buf.text) {
         return -ENOMEM;
     }
-
-    // Fill it, as the file says
-    int kind = vn->ino & 15;
-    if (vn->ino == MOUNTS_INO) {
-        vfs_report_mounts(&b);
-    } else if (vn->ino == PARTS_INO) { // as Linux's: 1 KiB blocks
-        kb_puts(&b, "major minor  #blocks  name\n\n");
-        for (int i = 0; blk_at(i); i++) {
-            struct blkdev *d = blk_at(i);
-            kb_unum(&b, d->whole ? 259 : 254), kb_putc(&b, ' '), kb_unum(&b, i);
-            kb_putc(&b, ' '), kb_unum(&b, d->sectors / 2), kb_putc(&b, ' ');
-            kb_puts(&b, d->name), kb_putc(&b, '\n');
-        }
-    } else if (vn->ino == CMDLINE_INO) {
-        kb_puts(&b, cmdline()), kb_putc(&b, '\n');
-    } else if (vn->ino == MEMINFO_INO) { // in KiB
-        kb_field(&b, "total", pmm_total_pages() * (PAGE_SIZE / 1024));
-        kb_field(&b, "free", pmm_free_pages() * (PAGE_SIZE / 1024));
-        kb_field(&b, "cache", blk_cache_bytes() / 1024);
-    } else if (vn->ino >= NETDEV_INO && vn->ino <= NETARP_INO) {
-    } else if (vn->ino >= SHM_INO && vn->ino <= MSG_INO) {
-    } else {
-        uint64_t fl = spin_lock_irqsave(&sched_lock);
-        struct proc *p = proc_find_locked(vn->ino >> 4);
-        if (p && kind == P_STATUS) {
-            report_status(&b, p);
-        } else if (p && kind == P_FDS) {
-            report_fds(&b, p);
-        } else if (p && kind == P_CMDLINE) {
-            for (size_t i = 0; i < p->cmdline_len; i++) {
-                kb_putc(&b, p->cmdline[i]);
-            }
-        }
-        spin_unlock_irqrestore(&sched_lock, fl);
-    }
+    write_file(&buf, vnode->ino);
 
     // Copy out the part asked for
-    size_t have = b.n < b.cap ? b.n : b.cap;
-    long r = 0;
-    if (off < have) {
-        r = have - off < n ? have - off : n;
-        memcpy(buf, b.p + off, r);
+    size_t count = 0;
+    if (offset < buf.len) {
+        size_t left = buf.len - offset;
+        count = left < size ? left : size;
+        memcpy(dest, buf.text + offset, count);
     }
-    kfree(b.p);
-    return r;
+    kfree(buf.text);
+    return count;
 }
 
-static long procfs_readlink(struct vnode *vn, char *buf, size_t n) {
-    (void)vn;
-    char num[16], *s = num + sizeof num;
-    pid_t v = curproc()->pid;
-    do {
-        *--s = '0' + v % 10, v /= 10;
-    } while (v);
-    size_t len = num + sizeof num - s;
-    len = len < n ? len : n;
-    memcpy(buf, s, len);
-    return len;
+// --- the other operations ----------------------------------------------------
+
+// self: a link to the directory of the process that reads it.
+static long procfs_readlink(struct vnode *, char *dest, size_t size) {
+    struct kbuf buf = {.text = dest, .size = size};
+    kbuf_printf(&buf, "%d", curproc()->pid);
+    return buf.len;
 }
 
-static int procfs_vget(struct fs *fs, uint64_t ino, struct vnode *vn) {
-    (void)fs;
+static void set_dir_mode(struct vnode *vnode) {
+    vnode->mode = S_IFDIR | 0555;
+    vnode->nlink = 2; // its name, and its own .
+}
 
-    // Set the times
-    vn->atime = vn->mtime = vn->ctime = time_real() / NSEC;
-    vn->nlink = 1;
-
-    // The fixed ones
-    if (ino == ROOT_INO || ino == SYSVIPC_INO || ino == NET_INO) {
-        vn->mode = S_IFDIR | 0555, vn->nlink = 2;
-        return 0;
+// Give a process's file its owner and time.
+static int fill_process_vnode(struct vnode *vnode, uint64_t ino) {
+    uint64_t flags = spin_lock_irqsave(&sched_lock);
+    const struct proc *proc = proc_find_locked(get_pid(ino));
+    if (proc) {
+        vnode->uid = proc->cred.euid;
+        vnode->gid = proc->cred.egid;
+        vnode->mtime = proc->start_time;
+        vnode->ctime = proc->start_time;
     }
-    if (ino == SELF_INO) {
-        vn->mode = S_IFLNK | 0777;
-        return 0;
-    }
-    if (ino == SYSRQ_INO) {
-        vn->mode = S_IFCHR | 0200;
-        return 0;
-    }
-    if (ino < 16) {
-        vn->mode = S_IFREG | 0444;
-        return 0;
-    }
-
-    // A process's: set its owner, if it is there
-    uint64_t fl = spin_lock_irqsave(&sched_lock);
-    struct proc *p = proc_find_locked(ino >> 4);
-    if (p) {
-        vn->uid = p->cred.euid, vn->gid = p->cred.egid;
-        vn->mtime = vn->ctime = p->start_time;
-    }
-    spin_unlock_irqrestore(&sched_lock, fl);
-    if (!p || (ino & 15) > P_FDS) {
+    spin_unlock_irqrestore(&sched_lock, flags);
+    if (!proc) {
         return -ENOENT;
     }
-    if ((ino & 15) == P_DIR) {
-        vn->mode = S_IFDIR | 0555, vn->nlink = 2;
-    } else {
-        vn->mode = S_IFREG | 0444;
+    if (get_process_file(ino) == PROCESS_DIR) {
+        set_dir_mode(vnode);
     }
     return 0;
 }
 
-static long sysrq_write(struct file *f, const void *buf, size_t n) {
-    (void)f;
-    char c;
-    if (n && copy_from_user(&c, buf, 1) == 0 && c == 'c') {
-        panic("sysrq: crash asked for");
+static int procfs_vget(struct fs *, uint64_t ino, struct vnode *vnode) {
+    // Make it a file made just now, which all may read
+    int64_t now = time_get_real() / NSEC;
+    vnode->atime = now;
+    vnode->mtime = now;
+    vnode->ctime = now;
+    vnode->nlink = 1;
+    vnode->mode = S_IFREG | 0444;
+
+    // Set what is different about this one
+    if (is_process_ino(ino)) {
+        return fill_process_vnode(vnode, ino);
     }
-    return n;
+    switch (ino) {
+    case ROOT_INO:
+    case SYSVIPC_INO:
+    case NET_INO:
+        set_dir_mode(vnode);
+        break;
+    case SELF_INO:
+        vnode->mode = S_IFLNK | 0777;
+        break;
+    case SYSRQ_INO:
+        vnode->mode = S_IFCHR | 0200;
+        break;
+    }
+    return 0;
 }
 
-static long sysrq_read(struct file *f, void *buf, size_t n) {
-    (void)f, (void)buf, (void)n;
-    return -EIO;
+// Linux's sysrq-trigger, with one of its requests: c crashes the kernel, to try
+// a panic. It is a device, so that procfs itself is never written to.
+static long sysrq_write(struct file *, const void *ubuf, size_t size) {
+    char request;
+    if (size > 0 && copy_from_user(&request, ubuf, 1) == 0 && request == 'c') {
+        panic("sysrq: crash asked for");
+    }
+    return size;
 }
+
+static long sysrq_read(struct file *, void *, size_t) {
+    return -EIO;
+} // as Linux
 
 static const struct file_ops sysrq_ops = {.read = sysrq_read,
                                           .write = sysrq_write};
 
-static int procfs_open(struct vnode *vn, int flags, struct file **out) {
-    if (vn->ino != SYSRQ_INO) {
+static int procfs_open(struct vnode *vnode, int flags, struct file **out) {
+    if (vnode->ino != SYSRQ_INO) {
         return -ENXIO;
     }
     if (curproc()->cred.euid != 0) {
         return -EPERM;
     }
-    return (*out = file_new(&sysrq_ops, flags, nullptr)) ? 0 : -ENOMEM;
+    *out = file_create(&sysrq_ops, flags, nullptr);
+    return *out ? 0 : -ENOMEM;
+}
+
+static void procfs_get_usage(struct fs *, struct fs_usage *usage) {
+    constexpr int linux_procfs = 0x9fa0; // the number Linux knows it by
+    *usage = (struct fs_usage){.magic = linux_procfs, .bsize = PAGE_SIZE};
 }
 
 static const struct vnode_ops procfs_vops = {
@@ -464,21 +540,21 @@ static const struct vnode_ops procfs_vops = {
     .readlink = procfs_readlink,
 };
 
-static void procfs_usage(struct fs *fs, struct fs_usage *u) {
-    (void)fs;
-    *u = (struct fs_usage){.magic = 0x9fa0, .bsize = 4096}; // Linux's procfs
-}
-
 static const struct fs_ops procfs_ops = {
-    .vget = procfs_vget, .usage = procfs_usage, .open = procfs_open};
+    .vget = procfs_vget,
+    .usage = procfs_get_usage,
+    .open = procfs_open,
+};
 
 struct fs *procfs_create(void) {
     struct fs *fs = kmalloc(sizeof(*fs));
     if (fs) {
-        *fs = (struct fs){.ops = &procfs_ops,
-                          .vops = &procfs_vops,
-                          .name = "procfs",
-                          .root_ino = ROOT_INO};
+        *fs = (struct fs){
+            .ops = &procfs_ops,
+            .vops = &procfs_vops,
+            .name = "procfs",
+            .root_ino = ROOT_INO,
+        };
     }
     return fs;
 }

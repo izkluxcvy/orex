@@ -21,7 +21,8 @@ ssize_t posix_getdents(int fd, void *buf, size_t size, int flags) {
         errno = EINVAL;
         return -1;
     }
-    return __syscall_ret(__syscall3(SYS_getdents64, fd, (long)buf, (long)size));
+    return __check_syscall(
+        __syscall3(SYS_getdents64, fd, (long)buf, (long)size));
 }
 
 DIR *fdopendir(int fd) {

@@ -11,7 +11,8 @@ int ioctl(int fd, unsigned long req, ...) {
     va_start(ap, req);
     void *arg = va_arg(ap, void *);
     va_end(ap);
-    return (int)__syscall_ret(__syscall3(SYS_ioctl, fd, (long)req, (long)arg));
+    return (int)__check_syscall(
+        __syscall3(SYS_ioctl, fd, (long)req, (long)arg));
 }
 
 int tcgetattr(int fd, struct termios *t) { return ioctl(fd, TCGETS, t); }

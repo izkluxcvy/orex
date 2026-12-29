@@ -23,4 +23,4 @@ static inline long __syscall5(long n, long a, long b, long c, long d, long e) {
     return __syscall6(n, a, b, c, d, e, 0);
 }
 
-long __syscall_ret(long r);
+long __check_syscall(long r);

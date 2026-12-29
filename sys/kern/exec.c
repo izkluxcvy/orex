@@ -155,7 +155,7 @@ static int args_push(struct exec_args *a, const char *s, int user) {
     }
 
     if (user) {
-        n = copy_str_from_user(a->buf + a->len, s, room);
+        n = copy_string_from_user(a->buf + a->len, s, room);
         if (n == -ENAMETOOLONG) {
             return -E2BIG;
         }

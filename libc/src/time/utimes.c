@@ -7,7 +7,7 @@
 
 int utimensat(int dirfd, const char *path, const struct timespec times[2],
               int flags) {
-    return (int)__syscall_ret(
+    return (int)__check_syscall(
         __syscall4(SYS_utimensat, dirfd, (long)path, (long)times, flags));
 }
 

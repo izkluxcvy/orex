@@ -6,10 +6,10 @@
 #include <errno.h>
 #include <kbuf.h>
 #include <kmalloc.h>
+#include <kstring.h>
 #include <ktime.h>
 #include <lock.h>
 #include <memcpy.h>
-#include <memmove.h>
 #include <memset.h>
 #include <mutex.h>
 #include <proc.h>
@@ -38,7 +38,7 @@ static struct mount *root_mount;
 static uint32_t next_dev = 1;
 static struct mutex rename_lock;
 
-struct file *file_new(const struct file_ops *ops, int flags, void *data) {
+struct file *file_create(const struct file_ops *ops, int flags, void *data) {
     struct file *f = kmalloc(sizeof(*f));
     if (f) {
         *f = (struct file){.ops = ops, .refs = 1, .flags = flags, .data = data};
@@ -70,14 +70,6 @@ void file_unref(struct file *f) {
         }
         kfree(f);
     }
-}
-
-static size_t strlen(const char *s) {
-    size_t n = 0;
-    while (s[n]) {
-        n++;
-    }
-    return n;
 }
 
 static struct vnode *cache_find(struct fs *fs, uint64_t ino) {
@@ -181,7 +173,7 @@ struct vobj *vfs_vobj(struct vnode *vn) {
         return o;
     }
     spin_unlock_irqrestore(&vnode_lock, flags);
-    struct vobj *fresh = vobj_new(vn);
+    struct vobj *fresh = vobj_create(vn);
     if (!fresh) {
         return nullptr;
     }
@@ -225,7 +217,7 @@ int vfs_permission(struct vnode *vn, int mask, int real) {
     uint32_t bits = vn->mode;
     if (uid == vn->uid) {
         bits >>= 6;
-    } else if (cred_in_group(c, vn->gid, real)) {
+    } else if (cred_is_in_group(c, vn->gid, real)) {
         bits >>= 3;
     }
     return ((bits & (uint32_t)mask) == (uint32_t)mask) ? 0 : -EACCES;
@@ -632,20 +624,17 @@ void vfs_shutdown() {
     blk_sync();
 }
 
-void vfs_report_mounts(struct kbuf *b) {
+void vfs_report_mounts(struct kbuf *buf) {
     uint64_t flags = spin_lock_irqsave(&vnode_lock);
     for (struct mount *m = root_mount; m;
          m = m == root_mount ? mount_list : m->next) {
-        kb_puts(b, m->fs->name ? m->fs->name : "none");
-        kb_putc(b, ' ');
-        kb_text(b, m->path, '!');
-        kb_putc(b, ' ');
-        kb_puts(b, m->fs->vops->write ? "rw" : "ro");
+        kbuf_printf(buf, "%s ", m->fs->name ? m->fs->name : "none");
+        kbuf_put_word(buf, m->path);
+        kbuf_printf(buf, m->fs->vops->write ? " rw" : " ro");
         if (m->fs->blk) {
-            kb_puts(b, " /dev/");
-            kb_puts(b, m->fs->blk->name);
+            kbuf_printf(buf, " /dev/%s", m->fs->blk->name);
         }
-        kb_putc(b, '\n');
+        kbuf_put_char(buf, '\n');
     }
     spin_unlock_irqrestore(&vnode_lock, flags);
 }
@@ -823,7 +812,7 @@ int vfs_open_vnode(struct vnode *vn, int flags, struct file **out) {
             (err = vfs_truncate(vn, 0)) != 0) {
             return err;
         }
-        if (!(*out = file_new(&vnode_file_ops, flags, nullptr))) {
+        if (!(*out = file_create(&vnode_file_ops, flags, nullptr))) {
             return -ENOMEM;
         }
         (*out)->vnode = vnode_ref(vn);
@@ -848,7 +837,7 @@ static int open_path(struct vnode *base, const char *path, int flags,
     }
     if ((flags & O_DIRECTORY) && !S_ISDIR(vn->mode)) {
         err = -ENOTDIR;
-    } else if (!(*out = file_new(&vnode_file_ops, O_PATH, nullptr))) {
+    } else if (!(*out = file_create(&vnode_file_ops, O_PATH, nullptr))) {
         err = -ENOMEM;
     } else {
         (*out)->vnode = vn;
@@ -1392,7 +1381,7 @@ long vfs_getcwd(char *buf, size_t size) {
 }
 
 void vfs_touch(struct vnode *vn, int what, int sync) {
-    uint64_t now = (uint64_t)(time_real() / NSEC);
+    uint64_t now = (uint64_t)(time_get_real() / NSEC);
     if (what & VFS_ATIME) {
         vn->atime = now;
     }
@@ -1408,7 +1397,7 @@ void vfs_touch(struct vnode *vn, int what, int sync) {
 }
 
 void vfs_accessed(struct vnode *vn) {
-    uint64_t now = (uint64_t)(time_real() / NSEC);
+    uint64_t now = (uint64_t)(time_get_real() / NSEC);
     if (vn->fs->vops->setattr &&
         (vn->atime <= vn->mtime || vn->atime <= vn->ctime ||
          now - vn->atime >= 24 * 3600)) {
@@ -1443,7 +1432,7 @@ int vfs_utimes(struct vnode *vn, const struct k_timespec *ts) {
     if (!vn->fs->vops->setattr) {
         return -EROFS;
     }
-    uint64_t now = (uint64_t)(time_real() / NSEC);
+    uint64_t now = (uint64_t)(time_get_real() / NSEC);
     uint64_t *field[2] = {&vn->atime, &vn->mtime};
     for (int i = 0; i < 2; i++) {
         if (!ts || ts[i].nsec == UTIME_NOW) {
@@ -1466,7 +1455,7 @@ int vfs_chmod(struct vnode *vn, uint32_t mode) {
     }
     mode &= 07777;
     vfs_touch(vn, VFS_CTIME, 0);
-    if (c->euid != 0 && !cred_in_group(c, vn->gid, 0)) {
+    if (c->euid != 0 && !cred_is_in_group(c, vn->gid, 0)) {
         mode &= ~(uint32_t)S_ISGID;
     }
     vn->mode = (vn->mode & S_IFMT) | mode;
@@ -1481,8 +1470,8 @@ int vfs_chown(struct vnode *vn, uint32_t uid, uint32_t gid) {
     if (gid == (uint32_t)-1) {
         gid = vn->gid;
     }
-    if (c->euid != 0 &&
-        (c->euid != vn->uid || (gid != vn->gid && !cred_in_group(c, gid, 0)))) {
+    if (c->euid != 0 && (c->euid != vn->uid ||
+                         (gid != vn->gid && !cred_is_in_group(c, gid, 0)))) {
         return -EPERM;
     }
     if (!vn->fs->vops->setattr) {

@@ -29,8 +29,8 @@ uint64_t rtc_read();
 
 void time_init();
 void time_tick(int user);
-uint64_t time_mono();
-int64_t time_real();
+uint64_t time_get_mono();
+int64_t time_get_real();
 
 int sleep_until(struct waitq *wq, uint64_t deadline);
 
@@ -46,6 +46,9 @@ void time_reap(struct proc *parent, struct proc *child);
 struct k_timespec {
     int64_t sec, nsec;
 };
+
+int64_t timespec_to_ns(struct k_timespec ts);
+int copy_timespec_in(const struct k_timespec *uts, int64_t *ns);
 
 long sys_clock_gettime(long clock, struct k_timespec *uts);
 long sys_clock_settime(long clock, const struct k_timespec *uts);

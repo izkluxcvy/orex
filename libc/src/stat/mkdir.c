@@ -4,7 +4,8 @@
 #include "syscall.h"
 
 int mkdirat(int dirfd, const char *path, mode_t mode) {
-    return (int)__syscall_ret(__syscall3(SYS_mkdirat, dirfd, (long)path, mode));
+    return (int)__check_syscall(
+        __syscall3(SYS_mkdirat, dirfd, (long)path, mode));
 }
 
 int mkdir(const char *path, mode_t mode) {
@@ -12,7 +13,7 @@ int mkdir(const char *path, mode_t mode) {
 }
 
 int mknodat(int dirfd, const char *path, mode_t mode, dev_t dev) {
-    return (int)__syscall_ret(
+    return (int)__check_syscall(
         __syscall4(SYS_mknodat, dirfd, (long)path, mode, (long)dev));
 }
 

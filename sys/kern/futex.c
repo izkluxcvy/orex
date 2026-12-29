@@ -123,13 +123,13 @@ static long deadline_of(const void *utimeout, int absolute, int realtime,
     }
     int64_t ns =
         ts.sec > INT64_MAX / NSEC - 1 ? INT64_MAX / 2 : ts.sec * NSEC + ts.nsec;
-    int64_t now = realtime ? time_real() : (int64_t)time_mono();
+    int64_t now = realtime ? time_get_real() : (int64_t)time_get_mono();
     int64_t rel = absolute ? ns - now : ns;
     if (rel <= 0) {
         *deadline = 1;
         return 0;
     }
-    *deadline = time_mono() + (uint64_t)rel;
+    *deadline = time_get_mono() + (uint64_t)rel;
     return 0;
 }
 

@@ -5,7 +5,7 @@
 
 int fstatat(int dirfd, const char *__restrict path, struct stat *__restrict st,
             int flags) {
-    return (int)__syscall_ret(
+    return (int)__check_syscall(
         __syscall4(SYS_newfstatat, dirfd, (long)path, (long)st, flags));
 }
 
@@ -18,5 +18,5 @@ int lstat(const char *__restrict path, struct stat *__restrict st) {
 }
 
 int fstat(int fd, struct stat *st) {
-    return (int)__syscall_ret(__syscall2(SYS_fstat, fd, (long)st));
+    return (int)__check_syscall(__syscall2(SYS_fstat, fd, (long)st));
 }

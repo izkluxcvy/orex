@@ -4,7 +4,7 @@
 #include <syscall.h>
 
 int unlinkat(int dirfd, const char *path, int flags) {
-    return (int)__syscall_ret(
+    return (int)__check_syscall(
         __syscall3(SYS_unlinkat, dirfd, (long)path, flags));
 }
 

@@ -21,7 +21,7 @@ struct vobj {
 #define VOBJ_HOLD   2
 #define VOBJ_NOFILL 4
 
-struct vobj *vobj_new(struct vnode *backing);
+struct vobj *vobj_create(struct vnode *backing);
 struct vobj *vobj_ref(struct vobj *o);
 void         vobj_put(struct vobj *o);
 void         vobj_link(struct vobj *o, struct vm_area *a);

@@ -68,7 +68,7 @@ void random_add(const void *data, size_t n, int bits) {
     // Tell
     if (now) {
         printf("random: seeded, %lu ms after boot\n",
-               (unsigned long)(time_mono() / 1000000));
+               (unsigned long)(time_get_mono() / 1000000));
         wake_seeded();
     }
 }
@@ -103,7 +103,7 @@ void random_init() {
     int bits = got * per;
 
     // Add to pool
-    uint64_t t[2] = {machdep_cycles(), (uint64_t)time_real()};
+    uint64_t t[2] = {machdep_cycles(), (uint64_t)time_get_real()};
     random_add(t, sizeof(t), 0);
     random_add(v, sizeof(v), bits);
     memset(v, 0, sizeof(v));

@@ -98,22 +98,17 @@ static inline int __timedwait(volatile int *addr, int val, clockid_t clock,
 }
 
 long __syscall_cp(long n, long a, long b, long c, long d, long e, long f);
-#define __scp1(n, a)    __syscall_cp(n, (long)(a), 0, 0, 0, 0, 0)
-#define __scp2(n, a, b) __syscall_cp(n, (long)(a), (long)(b), 0, 0, 0, 0)
-#define __scp3(n, a, b, c)                                                     \
-    __syscall_cp(n, (long)(a), (long)(b), (long)(c), 0, 0, 0)
-#define __scp4(n, a, b, c, d)                                                  \
-    __syscall_cp(n, (long)(a), (long)(b), (long)(c), (long)(d), 0, 0)
-#define __scp5(n, a, b, c, d, e)                                               \
-    __syscall_cp(n, (long)(a), (long)(b), (long)(c), (long)(d), (long)(e), 0)
-#define __scp6(n, a, b, c, d, e, f)                                            \
-    __syscall_cp(n, (long)(a), (long)(b), (long)(c), (long)(d), (long)(e),     \
-                 (long)(f))
-#define __syscall_cp1(n, a) __syscall_cp(n, (long)(a), 0, 0, 0, 0, 0)
+#define __syscall_cp1(n, a)    __syscall_cp(n, (long)(a), 0, 0, 0, 0, 0)
+#define __syscall_cp2(n, a, b) __syscall_cp(n, (long)(a), (long)(b), 0, 0, 0, 0)
 #define __syscall_cp3(n, a, b, c)                                              \
     __syscall_cp(n, (long)(a), (long)(b), (long)(c), 0, 0, 0)
 #define __syscall_cp4(n, a, b, c, d)                                           \
     __syscall_cp(n, (long)(a), (long)(b), (long)(c), (long)(d), 0, 0)
+#define __syscall_cp5(n, a, b, c, d, e)                                        \
+    __syscall_cp(n, (long)(a), (long)(b), (long)(c), (long)(d), (long)(e), 0)
+#define __syscall_cp6(n, a, b, c, d, e, f)                                     \
+    __syscall_cp(n, (long)(a), (long)(b), (long)(c), (long)(d), (long)(e),     \
+                 (long)(f))
 
 void __lock(volatile int *l);
 void __unlock(volatile int *l);
@@ -125,6 +120,17 @@ void __unlock_p(volatile int *l, int shared);
 #define FUTEX_TID_MASK   0x3fffffffu
 
 void __pthread_robust_init(struct pthread *self);
+
+static inline void __block_signals(sigset_t *old) {
+    sigset_t all;
+    sigfillset(&all);
+    __syscall4(SYS_rt_sigprocmask, SIG_BLOCK, (long)&all, (long)old,
+               sizeof(all));
+}
+
+static inline void __restore_signals(const sigset_t *old) {
+    __syscall4(SYS_rt_sigprocmask, SIG_SETMASK, (long)old, 0, sizeof(*old));
+}
 
 // Machine-dependent: arch/$(ARCH)/src
 int __clone(int (*fn)(void *), void *stack, int flags, void *arg, int *ptid,

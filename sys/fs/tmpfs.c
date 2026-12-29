@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <kmalloc.h>
+#include <kstring.h>
 #include <ktime.h>
 #include <memcmp.h>
 #include <memcpy.h>
@@ -45,7 +46,7 @@ struct tmpfs {
 static struct tmpfs *tfs_of(struct vnode *vn) { return (struct tmpfs *)vn->fs; }
 static struct tnode *node_of(struct vnode *vn) { return vn->priv; }
 
-static uint64_t now() { return (uint64_t)(time_real() / NSEC); }
+static uint64_t now() { return (uint64_t)(time_get_real() / NSEC); }
 
 static struct tnode *node_new(struct tmpfs *t, uint32_t mode, uint32_t uid,
                               uint32_t gid) {
@@ -182,7 +183,7 @@ static long t_write(struct vnode *vn, const void *buf, size_t n, uint64_t off) {
 
     mutex_lock(&t->lock);
     if (!node->data) {
-        node->data = vobj_new(nullptr);
+        node->data = vobj_create(nullptr);
     }
     mutex_unlock(&t->lock);
 
@@ -218,14 +219,6 @@ static int t_truncate(struct vnode *vn, uint64_t size) {
     mutex_unlock(&t->lock);
 
     return 0;
-}
-
-static size_t strlen(const char *s) {
-    size_t n = 0;
-    while (s[n]) {
-        n++;
-    }
-    return n;
 }
 
 static long t_readlink(struct vnode *vn, char *buf, size_t n) {
@@ -423,7 +416,7 @@ static struct vobj *t_vobj(struct vnode *vn) {
     struct tmpfs *t = tfs_of(vn);
     mutex_lock(&t->lock);
     if (!n->data) {
-        n->data = vobj_new(nullptr);
+        n->data = vobj_create(nullptr);
     }
     struct vobj *o = n->data ? vobj_ref(n->data) : nullptr;
     mutex_unlock(&t->lock);

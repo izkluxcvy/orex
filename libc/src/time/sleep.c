@@ -13,12 +13,12 @@ unsigned sleep(unsigned seconds) {
 }
 
 int getitimer(int which, struct itimerval *cur) {
-    return (int)__syscall_ret(__syscall2(SYS_getitimer, which, (long)cur));
+    return (int)__check_syscall(__syscall2(SYS_getitimer, which, (long)cur));
 }
 
 int setitimer(int which, const struct itimerval *__restrict value,
               struct itimerval *__restrict old) {
-    return (int)__syscall_ret(
+    return (int)__check_syscall(
         __syscall3(SYS_setitimer, which, (long)value, (long)old));
 }
 

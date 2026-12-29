@@ -14,7 +14,7 @@ struct cred {
     gid_t groups[NGROUPS_MAX];
 };
 
-int cred_in_group(const struct cred *c, gid_t gid, int real);
+int cred_is_in_group(const struct cred *c, gid_t gid, int real);
 
 long sys_getuid();
 long sys_geteuid();

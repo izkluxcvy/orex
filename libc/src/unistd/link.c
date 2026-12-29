@@ -6,8 +6,8 @@
 
 int linkat(int olddirfd, const char *old, int newdirfd, const char *new,
            int flags) {
-    return (int)__syscall_ret(__syscall5(SYS_linkat, olddirfd, (long)old,
-                                         newdirfd, (long)new, flags));
+    return (int)__check_syscall(__syscall5(SYS_linkat, olddirfd, (long)old,
+                                           newdirfd, (long)new, flags));
 }
 
 int link(const char *old, const char *new) {
@@ -15,7 +15,7 @@ int link(const char *old, const char *new) {
 }
 
 int symlinkat(const char *target, int dirfd, const char *path) {
-    return (int)__syscall_ret(
+    return (int)__check_syscall(
         __syscall3(SYS_symlinkat, (long)target, dirfd, (long)path));
 }
 
@@ -25,7 +25,7 @@ int symlink(const char *target, const char *path) {
 
 ssize_t readlinkat(int dirfd, const char *__restrict path, char *__restrict buf,
                    size_t size) {
-    return __syscall_ret(
+    return __check_syscall(
         __syscall4(SYS_readlinkat, dirfd, (long)path, (long)buf, size));
 }
 
@@ -35,11 +35,11 @@ ssize_t readlink(const char *__restrict path, char *__restrict buf,
 }
 
 int truncate(const char *path, off_t len) {
-    return (int)__syscall_ret(__syscall2(SYS_truncate, (long)path, len));
+    return (int)__check_syscall(__syscall2(SYS_truncate, (long)path, len));
 }
 
 int ftruncate(int fd, off_t len) {
-    return (int)__syscall_ret(__syscall2(SYS_ftruncate, fd, len));
+    return (int)__check_syscall(__syscall2(SYS_ftruncate, fd, len));
 }
 
 int lockf(int fd, int cmd, off_t len) {

@@ -19,7 +19,7 @@
 #include <syscall.h>
 
 int uname(struct utsname *u) {
-    return (int)__syscall_ret(__syscall1(SYS_uname, (long)u));
+    return (int)__check_syscall(__syscall1(SYS_uname, (long)u));
 }
 
 int gethostname(char *name, size_t len) {
@@ -38,7 +38,7 @@ int gethostname(char *name, size_t len) {
 }
 
 int sethostname(const char *name, size_t len) {
-    return (int)__syscall_ret(
+    return (int)__check_syscall(
         __syscall2(SYS_sethostname, (long)name, (long)len));
 }
 
@@ -75,7 +75,7 @@ static void fill(struct statvfs *st, const struct k_statfs *k) {
 
 int statvfs(const char *__restrict path, struct statvfs *__restrict st) {
     struct k_statfs k;
-    if (__syscall_ret(__syscall2(SYS_statfs, (long)path, (long)&k)) != 0) {
+    if (__check_syscall(__syscall2(SYS_statfs, (long)path, (long)&k)) != 0) {
         return -1;
     }
     fill(st, &k);
@@ -84,7 +84,7 @@ int statvfs(const char *__restrict path, struct statvfs *__restrict st) {
 
 int fstatvfs(int fd, struct statvfs *st) {
     struct k_statfs k;
-    if (__syscall_ret(__syscall2(SYS_fstatfs, fd, (long)&k)) != 0) {
+    if (__check_syscall(__syscall2(SYS_fstatfs, fd, (long)&k)) != 0) {
         return -1;
     }
     fill(st, &k);
@@ -133,13 +133,13 @@ long ulimit(int cmd, ...) {
 int getpriority(int which, id_t who) {
     long r = __syscall2(SYS_getpriority, which, (long)who);
     if (r < 0) {
-        return (int)__syscall_ret(r);
+        return (int)__check_syscall(r);
     }
     return 20 - (int)r;
 }
 
 int setpriority(int which, id_t who, int value) {
-    return (int)__syscall_ret(
+    return (int)__check_syscall(
         __syscall3(SYS_setpriority, which, (long)who, value));
 }
 
@@ -161,40 +161,41 @@ int nice(int incr) {
 }
 
 int sched_getparam(pid_t pid, struct sched_param *p) {
-    return (int)__syscall_ret(__syscall2(SYS_sched_getparam, pid, (long)p));
+    return (int)__check_syscall(__syscall2(SYS_sched_getparam, pid, (long)p));
 }
 
 int sched_setparam(pid_t pid, const struct sched_param *p) {
-    return (int)__syscall_ret(__syscall2(SYS_sched_setparam, pid, (long)p));
+    return (int)__check_syscall(__syscall2(SYS_sched_setparam, pid, (long)p));
 }
 
 int sched_getscheduler(pid_t pid) {
-    return (int)__syscall_ret(__syscall1(SYS_sched_getscheduler, pid));
+    return (int)__check_syscall(__syscall1(SYS_sched_getscheduler, pid));
 }
 
 int sched_setscheduler(pid_t pid, int policy, const struct sched_param *p) {
-    return (int)__syscall_ret(
+    return (int)__check_syscall(
         __syscall3(SYS_sched_setscheduler, pid, policy, (long)p));
 }
 
 int mount(const char *src, const char *target, const char *type,
           unsigned long flags, const void *data) {
-    return (int)__syscall_ret(__syscall5(SYS_mount, (long)src, (long)target,
-                                         (long)type, (long)flags, (long)data));
+    return (int)__check_syscall(__syscall5(SYS_mount, (long)src, (long)target,
+                                           (long)type, (long)flags,
+                                           (long)data));
 }
 
 int umount2(const char *target, int flags) {
-    return (int)__syscall_ret(__syscall2(SYS_umount2, (long)target, flags));
+    return (int)__check_syscall(__syscall2(SYS_umount2, (long)target, flags));
 }
 
 int umount(const char *target) { return umount2(target, 0); }
 
 int klogctl(int type, char *buf, int len) {
-    return (int)__syscall_ret(__syscall3(SYS_syslog, type, (long)buf, len));
+    return (int)__check_syscall(__syscall3(SYS_syslog, type, (long)buf, len));
 }
 
 int reboot(int how) {
-    return (int)__syscall_ret(
+    return (int)__check_syscall(
         __syscall3(SYS_reboot, 0xfee1dead, 672274793, (unsigned)how));
 }
 
@@ -209,19 +210,19 @@ int __sched_cpucount(unsigned long size, const cpu_set_t *set) {
 int sched_getaffinity(pid_t pid, unsigned long size, cpu_set_t *set) {
     long r = __syscall3(SYS_sched_getaffinity, pid, size, (long)set);
     if (r < 0) {
-        return (int)__syscall_ret(r);
+        return (int)__check_syscall(r);
     }
     memset((char *)set + r, 0, size - (unsigned long)r);
     return 0;
 }
 
 int sched_setaffinity(pid_t pid, unsigned long size, const cpu_set_t *set) {
-    return (int)__syscall_ret(
+    return (int)__check_syscall(
         __syscall3(SYS_sched_setaffinity, pid, size, (long)set));
 }
 
 int sched_rr_get_interval(pid_t pid, struct timespec *ts) {
-    return (int)__syscall_ret(
+    return (int)__check_syscall(
         __syscall2(SYS_sched_rr_get_interval, pid, (long)ts));
 }
 

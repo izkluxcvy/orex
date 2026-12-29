@@ -81,16 +81,15 @@ int pthread_create(pthread_t *__restrict res,
     __libc_threads.threaded = 1;
     __atomic_fetch_add(&__libc_threads.threads_minus_1, 1, __ATOMIC_SEQ_CST);
 
-    sigset_t all, old;
-    sigfillset(&all);
-    __syscall4(SYS_rt_sigprocmask, SIG_BLOCK, (long)&all, (long)&old, 8);
+    sigset_t old;
+    __block_signals(&old);
     memcpy(&t->start_mask, &old, sizeof(t->start_mask));
     int r = __clone(start, top,
                     CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND |
                         CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS |
                         CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID,
                     t, (int *)&t->tid, (void *)TP_FROM_SELF(t), (int *)&t->tid);
-    __syscall4(SYS_rt_sigprocmask, SIG_SETMASK, (long)&old, 0, 8);
+    __restore_signals(&old);
     if (r < 0) {
         __atomic_fetch_sub(&__libc_threads.threads_minus_1, 1,
                            __ATOMIC_SEQ_CST);
@@ -392,10 +391,10 @@ int pthread_getcpuclockid(pthread_t th, clockid_t *clock) {
     return 0;
 }
 
-int sched_yield() { return (int)__syscall_ret(__syscall0(SYS_sched_yield)); }
+int sched_yield() { return (int)__check_syscall(__syscall0(SYS_sched_yield)); }
 int sched_get_priority_max(int policy) {
-    return (int)__syscall_ret(__syscall1(SYS_sched_get_priority_max, policy));
+    return (int)__check_syscall(__syscall1(SYS_sched_get_priority_max, policy));
 }
 int sched_get_priority_min(int policy) {
-    return (int)__syscall_ret(__syscall1(SYS_sched_get_priority_min, policy));
+    return (int)__check_syscall(__syscall1(SYS_sched_get_priority_min, policy));
 }

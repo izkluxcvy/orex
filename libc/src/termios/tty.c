@@ -11,10 +11,10 @@
 
 #include <syscall.h>
 
-pid_t setsid() { return (pid_t)__syscall_ret(__syscall0(SYS_setsid)); }
+pid_t setsid() { return (pid_t)__check_syscall(__syscall0(SYS_setsid)); }
 
 pid_t getsid(pid_t pid) {
-    return (pid_t)__syscall_ret(__syscall1(SYS_getsid, pid));
+    return (pid_t)__check_syscall(__syscall1(SYS_getsid, pid));
 }
 
 static int search(const char *dir, const struct stat *want, char *buf,
@@ -74,7 +74,7 @@ int getentropy(void *buf, size_t n) {
     do {
         r = __syscall3(SYS_getrandom, (long)buf, (long)n, 0);
     } while (r == -EINTR);
-    return r == (long)n ? 0 : (int)__syscall_ret(r < 0 ? r : -EIO);
+    return r == (long)n ? 0 : (int)__check_syscall(r < 0 ? r : -EIO);
 }
 
 int posix_openpt(int flags) {

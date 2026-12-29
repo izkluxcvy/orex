@@ -29,7 +29,7 @@ SRCS += mm/init.c mm/pmm.c mm/kmalloc.c
 SRCS += dev/console.c dev/acpi.c dev/pci.c dev/virtio.c dev/virtio_blk.c \
 		dev/virtio_rng.c
 SRCS += fs/ramfs.c fs/devfs.c fs/ext2.c fs/tmpfs.c fs/procfs.c
-SRCS += lib/printf.c lib/memcmp.c lib/crypto.c
+SRCS += lib/printf.c lib/kstring.c lib/memcmp.c lib/crypto.c
 OBJS := $(SRCS:%.c=$(OBJDIR)/sys/%.o)
 
 .PHONY: all

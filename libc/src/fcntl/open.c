@@ -12,8 +12,8 @@ int openat(int dirfd, const char *path, int flags, ...) {
         mode = va_arg(ap, mode_t);
         va_end(ap);
     }
-    return (int)__syscall_ret(
-        __scp4(SYS_openat, dirfd, (long)path, flags, mode));
+    return (int)__check_syscall(
+        __syscall_cp4(SYS_openat, dirfd, (long)path, flags, mode));
 }
 
 int open(const char *path, int flags, ...) {

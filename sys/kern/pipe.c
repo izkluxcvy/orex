@@ -248,8 +248,8 @@ int pipe_create(struct file *out[2]) {
     p->readers = p->writers = 1;
     p->reader_opens = p->writer_opens = 1;
 
-    out[0] = file_new(&pipe_ops, O_RDONLY, p);
-    out[1] = file_new(&pipe_ops, O_WRONLY, p);
+    out[0] = file_create(&pipe_ops, O_RDONLY, p);
+    out[1] = file_create(&pipe_ops, O_WRONLY, p);
     if (!out[0] || !out[1]) {
         kfree(out[0]);
         kfree(out[1]);
@@ -261,7 +261,7 @@ int pipe_create(struct file *out[2]) {
 
 int fifo_open(struct vnode *vn, int flags, struct file **out) {
     struct pipe *fresh = pipe_new();
-    struct file *f = file_new(&pipe_ops, flags, nullptr);
+    struct file *f = file_create(&pipe_ops, flags, nullptr);
     if (!fresh || !f) {
         kfree(fresh);
         kfree(f);

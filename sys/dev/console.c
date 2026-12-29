@@ -3,227 +3,273 @@
 
 #include <boot_info.h>
 #include <console.h>
-#include <memmove.h>
+#include <kstring.h>
 #include <printf.h>
 
 #include "font8x16.h"
 #include "pmap.h"
 
+// The screen as a terminal: characters in cells, drawn on the framebuffer.
+
 enum { PIXEL_FORMAT_RGB = 0, PIXEL_FORMAT_BGR = 1 };
 
 #define MAX_COLS 256
 #define MAX_ROWS 128
-#define DEF      16 // default color
+// Colours: 0 to 15 are the sixteen, and this one the default, of the text or of
+// the background.
+#define DEFAULT_COLOR 16
+
+// Where the palette has the two defaults.
+enum { PALETTE_DEFAULT_FG = 16, PALETTE_DEFAULT_BG = 17, PALETTE_SIZE = 18 };
 
 struct cell {
     uint8_t ch, attr, fg, bg;
 };
 
-static uint32_t   *fb;
-static size_t      pitch;
-static int         cols, rows;
+static uint32_t *fb;
+static size_t pitch; // pixels per scanline, not bytes
+static int cols, rows;
 static struct cell screen[MAX_ROWS * MAX_COLS];
-static uint32_t    palette[18]; // 16 + fg and bg
-static uint8_t     tab_stop[MAX_COLS];
+static uint32_t palette[PALETTE_SIZE];
+static bool tab_stop[MAX_COLS];
 
 static struct {
-    int     col, row;
-    int     wrap;
+    int col, row;
+    bool wrap_pending; // at the last column, a character written: the next one
+                       // wraps
     uint8_t attr, fg, bg;
-    int     top, bottom;
-    int     autowrap, cursor_on;
-} t;
+    int top, bottom; // the scrolling region, inclusive
+    bool autowrap, cursor_on;
+} term;
 
-static uint32_t pack(size_t format, uint8_t r, uint8_t g, uint8_t b) {
+static uint32_t pack_color(size_t format, uint8_t r, uint8_t g, uint8_t b) {
+    // Channels are stored in ascending byte order, so on little endian the
+    // first channel lands in the low bits.
     if (format == PIXEL_FORMAT_BGR) {
         return ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
     }
     return ((uint32_t)b << 16) | ((uint32_t)g << 8) | r;
 }
 
-static struct cell *at(int row, int col) { return &screen[row + cols * col]; }
-
-static struct cell blank() {
-    return (struct cell){.ch = ' ', .attr = 0, .fg = t.fg, .bg = t.bg};
+static int clamp(int value, int low, int high) {
+    if (value < low) {
+        return low;
+    }
+    return value > high ? high : value;
 }
 
-static void draw(int row, int col) {
-    const struct cell *c  = at(row, col);
-    int                fi = c->fg == DEF ? 16 : c->fg;
-    int                bi = c->bg == DEF ? 17 : c->bg;
-    uint32_t           f = palette[fi], b = palette[bi];
-    if (row == t.row && col == t.col && t.cursor_on) {
-        uint32_t x = f;
-        f          = b;
-        b          = x;
-    }
+static struct cell *get_cell(int row, int col) {
+    return &screen[row * cols + col];
+}
 
-    uint8_t ch =
-        c->ch >= FONT8X16_FIRST && c->ch <= FONT8X16_LAST ? c->ch : '?';
+static struct cell make_blank(void) {
+    return (struct cell){' ', 0, term.fg, term.bg};
+} // bce
+
+static void draw_cell(int row, int col) {
+    // Get the cell's colors
+    const struct cell *cell = get_cell(row, col);
+    int fg_index = cell->fg == DEFAULT_COLOR ? PALETTE_DEFAULT_FG : cell->fg;
+    int bg_index = cell->bg == DEFAULT_COLOR ? PALETTE_DEFAULT_BG : cell->bg;
+
+    // Swap them at the cursor
+    bool is_cursor = row == term.row && col == term.col && term.cursor_on;
+    bool swapped = is_cursor;
+    uint32_t fg = palette[swapped ? bg_index : fg_index];
+    uint32_t bg = palette[swapped ? fg_index : bg_index];
+
+    // Find the glyph, and where it goes
+    uint8_t ch = cell->ch >= FONT8X16_FIRST && cell->ch <= FONT8X16_LAST
+                     ? cell->ch
+                     : '?';
     const uint8_t *glyph = font8x16[ch - FONT8X16_FIRST];
-    uint32_t      *dest =
+    uint32_t *dest =
         fb + (size_t)row * FONT8X16_H * pitch + (size_t)col * FONT8X16_W;
+
+    // Draw 16 rows of 8 pixels
     for (int y = 0; y < FONT8X16_H; y++) {
         uint8_t bits = glyph[y];
         for (int x = 0; x < FONT8X16_W; x++) {
-            dest[x] = (bits & (0x80 >> x)) ? f : b;
+            dest[x] = (bits & (0x80 >> x)) ? fg : bg;
         }
         dest += pitch;
     }
 }
 
 static void draw_rows(int from, int to) {
-    for (int r = from; r <= to; r++) {
-        for (int c = 0; c < cols; c++) {
-            draw(r, c);
+    for (int row = from; row <= to; row++) {
+        for (int col = 0; col < cols; col++) {
+            draw_cell(row, col);
         }
     }
 }
 
-static void move_to(int row, int col) {
-    int orow = t.row, ocol = t.col;
-    t.row  = row < 0 ? 0 : row >= rows ? rows - 1 : row;
-    t.col  = col < 0 ? 0 : col >= cols ? cols - 1 : col;
-    t.wrap = 0;
-    if (orow < rows && ocol < cols) {
-        draw(orow, ocol);
+// The cursor is drawn as the cell reversed, so moving it redraws both.
+static void move_cursor(int row, int col) {
+    int old_row = term.row, old_col = term.col;
+    term.row = clamp(row, 0, rows - 1);
+    term.col = clamp(col, 0, cols - 1);
+    term.wrap_pending = false;
+    if (old_row < rows && old_col < cols) {
+        draw_cell(old_row, old_col);
     }
-    draw(t.row, t.col);
+    draw_cell(term.row, term.col);
 }
 
 static void clear_cells(int row, int from, int to) {
-    for (int c = from; c <= to; c++) {
-        *at(row, c) = blank();
-        draw(row, c);
+    for (int col = from; col <= to; col++) {
+        *get_cell(row, col) = make_blank();
+        draw_cell(row, col);
     }
 }
 
-static void scroll_region(int top, int bottom, int n) {
-    int height = bottom - top + 1;
-    if (n > height) {
-        n = height;
-    } else if (n < -height) {
-        n = -height;
+static void clear_rows(int from, int to) {
+    for (int row = from; row <= to; row++) {
+        clear_cells(row, 0, cols - 1);
     }
-    if (!n) {
+}
+
+// Rows of cells and of pixels moved to another place, the two of them allowed
+// to overlap.
+static void move_rows(int dest, int src, int count) {
+    size_t row_pixels = pitch * FONT8X16_H;
+    memmove(get_cell(dest, 0), get_cell(src, 0),
+            (size_t)count * cols * sizeof(struct cell));
+    memmove(fb + dest * row_pixels, fb + src * row_pixels,
+            count * row_pixels * sizeof(*fb));
+}
+
+// Lines top..bottom move up by lines (down if lines < 0), blanks coming in.
+static void scroll_region(int top, int bottom, int lines) {
+    // Limit the distance to the region's height
+    int height = bottom - top + 1;
+    lines = clamp(lines, -height, height);
+    if (lines == 0) {
         return;
     }
 
-    int    k    = n > 0 ? n : -n;
-    size_t line = pitch * FONT8X16_H;
-    int    on   = t.cursor_on;
-    t.cursor_on = 0;
-    draw(t.row, t.col);
-    t.cursor_on = on;
-    if (n > 0) {
-        memmove(at(top, 0), at(top + k, 0),
-                (size_t)(height - k) * cols * sizeof(struct cell));
-        memmove(fb + top * line, fb + (top + k) * line,
-                (height - k) * line * sizeof(*fb));
-        for (int r = bottom - k + 1; r <= bottom; r++) {
-            clear_cells(r, 0, cols - 1);
-        }
+    // Take the cursor off first: the drawn one is pixels too, and would move
+    // with them
+    bool was_on = term.cursor_on;
+    term.cursor_on = false;
+    draw_cell(term.row, term.col);
+    term.cursor_on = was_on;
+
+    // Move the rows that stay; clear the others
+    if (lines > 0) {
+        move_rows(top, top + lines, height - lines);
+        clear_rows(bottom - lines + 1, bottom);
     } else {
-        memmove(at(top + k, 0), at(top, 0),
-                (size_t)(height - k) * cols * sizeof(struct cell));
-        memmove(fb + (top + k) * line, fb + top * line,
-                (height - k) * line * sizeof(*fb));
-        for (int r = top; r < top + k; r++) {
-            clear_cells(r, 0, cols - 1);
-        }
+        move_rows(top - lines, top, height + lines);
+        clear_rows(top, top - lines - 1);
     }
-    draw(t.row, t.col);
+    draw_cell(term.row, term.col);
 }
 
-static void index_down() {
-    if (t.row == t.bottom) {
-        scroll_region(t.top, t.bottom, 1);
-    } else if (t.row < rows - 1) {
-        move_to(t.row + 1, t.col);
+static void move_down(void) {
+    if (term.row == term.bottom) {
+        scroll_region(term.top, term.bottom, 1);
+    } else if (term.row < rows - 1) {
+        move_cursor(term.row + 1, term.col);
     }
 }
 
 static void put_glyph(uint8_t ch) {
-    if (t.wrap && t.autowrap) {
-        move_to(t.row, 0);
-        index_down();
+    if (term.wrap_pending && term.autowrap) {
+        move_cursor(term.row, 0);
+        move_down();
     }
-    *at(t.row, t.col) = (struct cell){ch, t.attr, t.fg, t.bg};
-    if (t.col == cols - 1) {
-        t.wrap = 1;
-        draw(t.row, t.col);
+    *get_cell(term.row, term.col) =
+        (struct cell){ch, term.attr, term.fg, term.bg};
+    if (term.col == cols - 1) {
+        term.wrap_pending =
+            true; // as VT100's: the cursor stays, the wrap waits for the next
+        draw_cell(term.row, term.col);
     } else {
-        move_to(t.row, t.col + 1);
+        move_cursor(term.row, term.col + 1);
     }
 }
 
-void console_size(int *r, int *c) {
-    *r = fb ? rows : 24;
-    *c = fb ? cols : 80;
+static void reset_attributes(void) {
+    term.attr = 0;
+    term.fg = DEFAULT_COLOR;
+    term.bg = DEFAULT_COLOR;
 }
 
-static void reset() {
-    for (int c = 0; c < MAX_COLS; c++) {
-        tab_stop[c] = c && c % 8 == 0;
+static void reset_terminal(void) {
+    for (int col = 0; col < MAX_COLS; col++) {
+        tab_stop[col] = col && col % 8 == 0;
     }
-    t.attr = 0, t.fg = DEF, t.bg = DEF;
-    t.top = 0, t.bottom = rows - 1;
-    t.autowrap = 1, t.cursor_on = 1;
+    reset_attributes();
+    term.top = 0;
+    term.bottom = rows - 1;
+    term.autowrap = true;
+    term.cursor_on = true;
 }
 
-static void control(char c) {
+static void handle_control(char c) {
     switch (c) {
     case '\n':
     case '\v':
     case '\f':
-        index_down();
+        move_down();
         break;
     case '\r':
-        move_to(t.row, 0);
+        move_cursor(term.row, 0);
         break;
     case '\b':
-        move_to(t.row, t.col - 1);
+        move_cursor(term.row, term.col - 1);
         break;
     case '\t': {
-        int next = t.col + 1;
+        int next = term.col + 1;
         while (next < cols - 1 && !tab_stop[next]) {
             next++;
         }
-        move_to(t.row, next >= cols ? cols - 1 : next);
+        move_cursor(term.row, next);
         break;
     }
     }
 }
 
-void console_putc(char ch) {
+void console_putc(char c) {
     if (!fb) {
         return;
     }
-    unsigned char c = (unsigned char)ch;
-    if (c < 0x20 || c == 0x7F) {
-        control((char)c);
-        return;
+    uint8_t ch = c;
+
+    // Obey a control character; draw any other
+    if (ch < 0x20 || ch == 0x7f) {
+        handle_control(ch);
+    } else {
+        put_glyph(ch < 0x80 ? ch : '?');
     }
-    put_glyph(c);
 }
 
-void console_init(const struct framebuffer *fbinfo) {
-    size_t fmt = fbinfo->pixel_format;
-    if (!fbinfo->base || fbinfo->width < FONT8X16_W ||
-        fbinfo->height < FONT8X16_H) {
+void console_get_size(int *row_count, int *col_count) {
+    *row_count = fb ? rows : 24;
+    *col_count = fb ? cols : 80;
+}
+
+void console_init(const struct framebuffer *info) {
+    // Check for a framebuffer we can use
+    size_t format = info->pixel_format;
+    if (!info->base || info->width < FONT8X16_W || info->height < FONT8X16_H) {
         printf("console: no framebuffer\n");
         return;
     }
-    if (fmt != PIXEL_FORMAT_RGB && fmt != PIXEL_FORMAT_BGR) {
-        printf("console: unsupported pixel format %lu\n", fmt);
+    if (format != PIXEL_FORMAT_RGB && format != PIXEL_FORMAT_BGR) {
+        printf("console: unsupported pixel format %lu\n", format);
         return;
     }
 
-    pitch                           = fbinfo->pixels_per_scanline;
-    cols                            = (int)(fbinfo->width / FONT8X16_W);
-    rows                            = (int)(fbinfo->height / FONT8X16_H);
-    cols                            = cols > MAX_COLS ? MAX_COLS : cols;
-    rows                            = rows > MAX_ROWS ? MAX_ROWS : rows;
+    // Work out its size in characters
+    pitch = info->pixels_per_scanline;
+    cols = info->width / FONT8X16_W;
+    rows = info->height / FONT8X16_H;
+    cols = cols > MAX_COLS ? MAX_COLS : cols;
+    rows = rows > MAX_ROWS ? MAX_ROWS : rows;
+
+    // Make the palette
     static const uint8_t vga[16][3] = {
         {0x00, 0x00, 0x00}, {0xaa, 0x00, 0x00}, {0x00, 0xaa, 0x00},
         {0xaa, 0x55, 0x00}, {0x00, 0x00, 0xaa}, {0xaa, 0x00, 0xaa},
@@ -233,23 +279,27 @@ void console_init(const struct framebuffer *fbinfo) {
         {0xff, 0xff, 0xff},
     };
     for (int i = 0; i < 16; i++) {
-        palette[i] = pack(fmt, vga[i][0], vga[i][1], vga[i][2]);
+        palette[i] = pack_color(format, vga[i][0], vga[i][1], vga[i][2]);
     }
-    palette[16] = pack(fmt, 0xC0, 0xC0, 0xC0);
-    palette[17] = pack(fmt, 0x00, 0x00, 0x00);
-    fb          = phys_to_virt(fbinfo->base);
-    reset();
-    for (int r = 0; r < rows; r++) {
-        for (int c = 0; c < cols; c++) {
-            *at(r, c) = blank();
+    palette[PALETTE_DEFAULT_FG] = pack_color(format, 0xc0, 0xc0, 0xc0);
+    palette[PALETTE_DEFAULT_BG] = pack_color(format, 0x00, 0x00, 0x00);
+
+    // Clear the cells and the screen
+    fb = phys_to_virt(info->base);
+    reset_terminal();
+    for (int row = 0; row < rows; row++) {
+        for (int col = 0; col < cols; col++) {
+            *get_cell(row, col) = make_blank();
         }
     }
-    for (size_t i = 0; i < pitch * fbinfo->height; i++) {
-        fb[i] = palette[17];
+    for (size_t i = 0; i < pitch * info->height; i++) {
+        fb[i] = palette[PALETTE_DEFAULT_BG];
     }
     draw_rows(0, rows - 1);
+
+    // Print here too
     printf_add_sink(console_putc);
 
-    printf("console: initialized %lux%lu, %dx%d chars\n", fbinfo->width,
-           fbinfo->height, cols, rows);
+    printf("console: initialized %lux%lu, %dx%d chars\n", info->width,
+           info->height, cols, rows);
 }

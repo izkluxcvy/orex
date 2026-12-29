@@ -35,7 +35,7 @@ static void clear_dirty(uintptr_t *s) {
     }
 }
 
-struct vobj *vobj_new(struct vnode *backing) {
+struct vobj *vobj_create(struct vnode *backing) {
     struct vobj *o = kmalloc(sizeof(*o));
     if (o) {
         *o = (struct vobj){.refs = 1, .backing = backing};
@@ -72,7 +72,7 @@ void vobj_unlink(struct vobj *o, struct vm_area *a) {
 static void unmap_from(struct vobj *o, uint64_t keep) {
     uint64_t f = spin_lock_irqsave(&obj_lock);
     for (struct vm_area *a = o->areas; a; a = a->obj_next) {
-        uint64_t first = a->off / PAGE_SIZE;
+        uint64_t first = a->offset / PAGE_SIZE;
         for (uintptr_t va = a->start; va < a->end; va += PAGE_SIZE) {
             if (first + (va - a->start) / PAGE_SIZE >= keep) {
                 pmap_remove(a->vm->pmap, va);

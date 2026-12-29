@@ -13,5 +13,5 @@ long syscall(long n, ...) {
     long e = va_arg(ap, long);
     long f = va_arg(ap, long);
     va_end(ap);
-    return __syscall_ret(__syscall6(n, a, b, c, d, e, f));
+    return __check_syscall(__syscall6(n, a, b, c, d, e, f));
 }

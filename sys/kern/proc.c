@@ -51,7 +51,7 @@ static struct proc *proc_alloc(const char *name) {
     memset(p, 0, sizeof(*p));
 
     set_name(p, name);
-    p->start_time = time_real() / NSEC;
+    p->start_time = time_get_real() / NSEC;
     waitq_init(&p->child_exit);
     waitq_init(&p->stop_wait);
     waitq_init(&p->exec_wait);

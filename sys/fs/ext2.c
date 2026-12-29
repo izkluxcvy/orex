@@ -829,7 +829,7 @@ static int make_inode(struct ext2_fs *e, uint32_t mode, uint16_t links,
     ip->uid_high = (uint16_t)(uid >> 16);
     ip->gid = (uint16_t)gid;
     ip->gid_high = (uint16_t)(gid >> 16);
-    ip->atime = ip->mtime = ip->ctime = (uint32_t)(time_real() / NSEC);
+    ip->atime = ip->mtime = ip->ctime = (uint32_t)(time_get_real() / NSEC);
     return 0;
 }
 
@@ -1218,7 +1218,7 @@ static void ext2_shutdown(struct fs *fs) {
     }
     mutex_lock(&e->lock);
     e->sb->state |= STATE_VALID;
-    e->sb->wtime = (uint32_t)(time_real() / NSEC);
+    e->sb->wtime = (uint32_t)(time_get_real() / NSEC);
     sync_super(e);
     mutex_unlock(&e->lock);
 }
@@ -1230,7 +1230,7 @@ static void mark_mounted(struct ext2_fs *e) {
     }
     sb->state &= ~STATE_VALID;
     sb->mnt_count++;
-    sb->mtime = (uint32_t)(time_real() / NSEC);
+    sb->mtime = (uint32_t)(time_get_real() / NSEC);
     sync_super(e);
 }
 

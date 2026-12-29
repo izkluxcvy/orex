@@ -38,7 +38,7 @@ int __sigaction_internal(int sig, const struct sigaction *__restrict act,
     long r = __syscall4(SYS_rt_sigaction, sig, act ? (long)&k : 0,
                         old ? (long)&ko : 0, 8);
     if (r) {
-        return (int)__syscall_ret(r);
+        return (int)__check_syscall(r);
     }
     if (old) {
         old->sa_handler = ko.handler;

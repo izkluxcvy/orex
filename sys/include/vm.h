@@ -30,7 +30,7 @@ struct vm_area {
     uintptr_t start, end;
     int prot;
     struct vnode *vn;
-    uint64_t off;
+    uint64_t offset;
     uintptr_t file_end;
     struct vobj *obj;
     struct vmspace *vm;

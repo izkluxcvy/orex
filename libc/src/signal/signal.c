@@ -7,7 +7,7 @@
 #include "syscall.h"
 
 int kill(pid_t pid, int sig) {
-    return (int)__syscall_ret(__syscall2(SYS_kill, pid, sig));
+    return (int)__check_syscall(__syscall2(SYS_kill, pid, sig));
 }
 
 int killpg(pid_t pgrp, int sig) {
@@ -48,23 +48,23 @@ int sigprocmask(int how, const sigset_t *__restrict set,
 }
 
 int sigpending(sigset_t *set) {
-    return (int)__syscall_ret(__syscall2(SYS_rt_sigpending, (long)set, 8));
+    return (int)__check_syscall(__syscall2(SYS_rt_sigpending, (long)set, 8));
 }
 
 int sigsuspend(const sigset_t *mask) {
     sigset_t own = *mask;
     own.__bits[0] &= ~(1UL << (SIGCANCEL - 1));
-    return (int)__syscall_ret(
+    return (int)__check_syscall(
         __syscall_cp(SYS_rt_sigsuspend, (long)&own, 8, 0, 0, 0, 0));
 }
 
 int pause(void) {
-    return (int)__syscall_ret(__syscall_cp(SYS_pause, 0, 0, 0, 0, 0, 0));
+    return (int)__check_syscall(__syscall_cp(SYS_pause, 0, 0, 0, 0, 0, 0));
 }
 
 int sigtimedwait(const sigset_t *__restrict set, siginfo_t *__restrict info,
                  const struct timespec *__restrict timeout) {
-    return (int)__syscall_ret(
+    return (int)__check_syscall(
         __syscall_cp4(SYS_rt_sigtimedwait, set, info, timeout, 8));
 }
 
@@ -92,7 +92,7 @@ int sigqueue(pid_t pid, int sig, union sigval value) {
     info.si_pid = getpid();
     info.si_uid = getuid();
     info.si_value = value;
-    return (int)__syscall_ret(
+    return (int)__check_syscall(
         __syscall3(SYS_rt_sigqueueinfo, pid, sig, (long)&info));
 }
 
@@ -101,5 +101,6 @@ int sigaltstack(const stack_t *__restrict ss, stack_t *__restrict old) {
         errno = ENOMEM;
         return -1;
     }
-    return (int)__syscall_ret(__syscall2(SYS_sigaltstack, (long)ss, (long)old));
+    return (int)__check_syscall(
+        __syscall2(SYS_sigaltstack, (long)ss, (long)old));
 }

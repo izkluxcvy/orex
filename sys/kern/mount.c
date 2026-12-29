@@ -29,15 +29,15 @@ static long mount_(const char *usrc, const char *utarget, const char *utype,
         return -EPERM;
     }
     char target[256], type[32] = "", src[256] = "";
-    long err = copy_str_from_user(target, utarget, sizeof(target));
+    long err = copy_string_from_user(target, utarget, sizeof(target));
     if (err < 0) {
         return err;
     }
     if (flags & MS_REMOUNT) {
         return vfs_remount(target, (flags & MS_RDONLY) != 0);
     }
-    if ((err = copy_str_from_user(type, utype, sizeof(type))) < 0 ||
-        (usrc && (err = copy_str_from_user(src, usrc, sizeof(src))) < 0)) {
+    if ((err = copy_string_from_user(type, utype, sizeof(type))) < 0 ||
+        (usrc && (err = copy_string_from_user(src, usrc, sizeof(src))) < 0)) {
         return err;
     }
     struct fs *fs = nullptr;
@@ -90,7 +90,7 @@ long sys_umount2(const char *utarget, int flags) {
         return -EPERM;
     }
     char target[256];
-    long err = copy_str_from_user(target, utarget, sizeof(target));
+    long err = copy_string_from_user(target, utarget, sizeof(target));
     if (err >= 0) {
         mutex_lock(&mount_mutex);
         err = vfs_umount(target);

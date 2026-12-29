@@ -55,7 +55,7 @@ static const struct file_ops tty_ops = {
 };
 
 static int open_tty(struct tty *t, int flags, struct file **out) {
-    if (!(*out = file_new(&tty_ops, flags, t))) {
+    if (!(*out = file_create(&tty_ops, flags, t))) {
         return -ENOMEM;
     }
     tty_opened(t, flags);
@@ -63,7 +63,7 @@ static int open_tty(struct tty *t, int flags, struct file **out) {
 }
 
 struct file *vfs_console() {
-    struct file *f = file_new(&tty_ops, O_RDWR, tty_console());
+    struct file *f = file_create(&tty_ops, O_RDWR, tty_console());
     struct vnode *root = vfs_root();
     if (f && vfs_lookup(root, "/dev/console", VFS_FOLLOW, &f->vnode) != 0) {
         f->vnode = nullptr;
@@ -184,7 +184,7 @@ static const struct file_ops urandom_ops = {
     .read = random_read, .write = random_write, .poll = random_poll};
 
 static int simple(const struct file_ops *ops, int flags, struct file **out) {
-    return (*out = file_new(ops, flags, nullptr)) ? 0 : -ENOMEM;
+    return (*out = file_create(ops, flags, nullptr)) ? 0 : -ENOMEM;
 }
 
 static int null_open(int flags, struct file **out) {
@@ -197,7 +197,7 @@ static int full_open(int flags, struct file **out) {
     return simple(&full_ops, flags, out);
 }
 static int random_open(int flags, struct file **out) {
-    return (*out = file_new(&random_ops, flags, (void *)1)) ? 0 : -ENOMEM;
+    return (*out = file_create(&random_ops, flags, (void *)1)) ? 0 : -ENOMEM;
 }
 static int urandom_open(int flags, struct file **out) {
     return simple(&urandom_ops, flags, out);
@@ -466,7 +466,7 @@ static const struct fs_ops devfs_ops = {
 
 struct fs *devfs_create() {
     struct fs *fs = kmalloc(sizeof(*fs));
-    booted = (uint64_t)(time_real() / NSEC);
+    booted = (uint64_t)(time_get_real() / NSEC);
     if (fs) {
         *fs = (struct fs){.ops = &devfs_ops,
                           .vops = &devfs_vops,

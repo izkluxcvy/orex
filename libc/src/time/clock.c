@@ -7,25 +7,26 @@
 #include <syscall.h>
 
 int clock_gettime(clockid_t clock, struct timespec *ts) {
-    return (int)__syscall_ret(__syscall2(SYS_clock_gettime, clock, (long)ts));
+    return (int)__check_syscall(__syscall2(SYS_clock_gettime, clock, (long)ts));
 }
 
 int clock_settime(clockid_t clock, const struct timespec *ts) {
-    return (int)__syscall_ret(__syscall2(SYS_clock_settime, clock, (long)ts));
+    return (int)__check_syscall(__syscall2(SYS_clock_settime, clock, (long)ts));
 }
 
 int clock_getres(clockid_t clock, struct timespec *res) {
-    return (int)__syscall_ret(__syscall2(SYS_clock_getres, clock, (long)res));
+    return (int)__check_syscall(__syscall2(SYS_clock_getres, clock, (long)res));
 }
 
 int clock_nanosleep(clockid_t clock, int flags, const struct timespec *req,
                     struct timespec *rem) {
-    return (int)-__scp4(SYS_clock_nanosleep, clock, flags, (long)req,
-                        (long)rem);
+    return (int)-__syscall_cp4(SYS_clock_nanosleep, clock, flags, (long)req,
+                               (long)rem);
 }
 
 int nanosleep(const struct timespec *req, struct timespec *rem) {
-    return (int)__syscall_ret(__scp2(SYS_nanosleep, (long)req, (long)rem));
+    return (int)__check_syscall(
+        __syscall_cp2(SYS_nanosleep, (long)req, (long)rem));
 }
 
 time_t time(time_t *t) {

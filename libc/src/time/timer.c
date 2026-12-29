@@ -63,12 +63,11 @@ static int thread_timer(clockid_t clock, struct sigevent *sev, timer_t *id) {
         pthread_attr_init(&a);
     }
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-    sigset_t all, old;
-    sigfillset(&all);
-    __syscall4(SYS_rt_sigprocmask, SIG_BLOCK, (long)&all, (long)&old, 8);
+    sigset_t old;
+    __block_signals(&old);
     pthread_t t;
     int e = pthread_create(&t, &a, helper_main, h);
-    __syscall4(SYS_rt_sigprocmask, SIG_SETMASK, (long)&old, 0, 8);
+    __restore_signals(&old);
     if (e) {
         free(h);
         errno = EAGAIN;
@@ -86,7 +85,7 @@ static int thread_timer(clockid_t clock, struct sigevent *sev, timer_t *id) {
     }
     sem_post(&h->go);
     if (r) {
-        return (int)__syscall_ret(r);
+        return (int)__check_syscall(r);
     }
     *id = (timer_t)h;
     return 0;
@@ -100,7 +99,7 @@ int timer_create(clockid_t clock, struct sigevent *__restrict sev,
     int kid;
     long r = __syscall3(SYS_timer_create, clock, (long)sev, (long)&kid);
     if (r) {
-        return (int)__syscall_ret(r);
+        return (int)__check_syscall(r);
     }
     *id = (timer_t)(long)kid;
     return 0;
@@ -113,20 +112,21 @@ int timer_delete(timer_t id) {
         h->gone = 1;
         __syscall3(SYS_tgkill, getpid(), h->tid, SIGTIMER);
     }
-    return (int)__syscall_ret(r);
+    return (int)__check_syscall(r);
 }
 
 int timer_getoverrun(timer_t id) {
-    return (int)__syscall_ret(__syscall1(SYS_timer_getoverrun, ID(id)));
+    return (int)__check_syscall(__syscall1(SYS_timer_getoverrun, ID(id)));
 }
 
 int timer_gettime(timer_t id, struct itimerspec *cur) {
-    return (int)__syscall_ret(__syscall2(SYS_timer_gettime, ID(id), (long)cur));
+    return (int)__check_syscall(
+        __syscall2(SYS_timer_gettime, ID(id), (long)cur));
 }
 
 int timer_settime(timer_t id, int flags,
                   const struct itimerspec *__restrict value,
                   struct itimerspec *__restrict old) {
-    return (int)__syscall_ret(
+    return (int)__check_syscall(
         __syscall4(SYS_timer_settime, ID(id), flags, (long)value, (long)old));
 }

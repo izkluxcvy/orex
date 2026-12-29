@@ -81,7 +81,7 @@ int remove(const char *path) {
 }
 
 int renameat(int olddir, const char *old, int newdir, const char *new) {
-    return (int)__syscall_ret(
+    return (int)__check_syscall(
         __syscall4(SYS_renameat, olddir, (long)old, newdir, (long)new));
 }
 

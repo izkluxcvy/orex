@@ -10,16 +10,16 @@
 
 void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
     long r = __syscall6(SYS_mmap, (long)addr, (long)len, prot, flags, fd, off);
-    return __syscall_ret(r) == -1 ? MAP_FAILED : (void *)r;
+    return __check_syscall(r) == -1 ? MAP_FAILED : (void *)r;
 }
 
 int mprotect(void *addr, size_t len, int prot) {
-    return (int)__syscall_ret(
+    return (int)__check_syscall(
         __syscall3(SYS_mprotect, (long)addr, (long)len, prot));
 }
 
 int munmap(void *addr, size_t len) {
-    return (int)__syscall_ret(__syscall2(SYS_munmap, (long)addr, (long)len));
+    return (int)__check_syscall(__syscall2(SYS_munmap, (long)addr, (long)len));
 }
 
 int posix_madvise(void *addr, size_t len, int advice) {
@@ -41,7 +41,8 @@ int madvise(void *addr, size_t len, int advice) {
 }
 
 int msync(void *addr, size_t len, int flags) {
-    return (int)__syscall_ret(__scp3(SYS_msync, (long)addr, (long)len, flags));
+    return (int)__check_syscall(
+        __syscall_cp3(SYS_msync, (long)addr, (long)len, flags));
 }
 
 #define SHM_DIR "/dev/shm/"

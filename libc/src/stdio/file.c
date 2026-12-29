@@ -6,13 +6,13 @@
 #include <syscall.h>
 
 ssize_t __fd_read(FILE *f, unsigned char *buf, size_t n) {
-    return __syscall_ret(__syscall3(SYS_read, f->fd, (long)buf, (long)n));
+    return __check_syscall(__syscall3(SYS_read, f->fd, (long)buf, (long)n));
 }
 
 ssize_t __fd_write(FILE *f, const unsigned char *buf, size_t n) {
     while (n) {
         ssize_t w =
-            __syscall_ret(__syscall3(SYS_write, f->fd, (long)buf, (long)n));
+            __check_syscall(__syscall3(SYS_write, f->fd, (long)buf, (long)n));
         if (w < 0) {
             return -1;
         }
@@ -27,7 +27,7 @@ off_t __fd_seek(FILE *f, off_t off, int whence) {
 }
 
 int __fd_close(FILE *f) {
-    return (int)__syscall_ret(__syscall1(SYS_close, f->fd));
+    return (int)__check_syscall(__syscall1(SYS_close, f->fd));
 }
 
 #define STD(name, fdno, fl, nextp, prevp)                                      \

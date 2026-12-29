@@ -51,7 +51,7 @@ int copy_to_user(void *udst, const void *src, size_t n) {
     return __uaccess_copy(udst, src, n) ? -EFAULT : 0;
 }
 
-long copy_str_from_user(char *dst, const char *usrc, size_t max) {
+long copy_string_from_user(char *dst, const char *usrc, size_t max) {
     for (size_t i = 0; i < max;) {
         uintptr_t p     = (uintptr_t)(usrc + i);
         size_t    chunk = PAGE_SIZE - (p & (PAGE_SIZE - 1));

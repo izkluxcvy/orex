@@ -470,7 +470,7 @@ static const struct file_ops blkfile_ops = {
 };
 
 int blk_open(struct blkdev *dev, int flags, struct file **out) {
-    return (*out = file_new(&blkfile_ops, flags, dev)) ? 0 : -ENOMEM;
+    return (*out = file_create(&blkfile_ops, flags, dev)) ? 0 : -ENOMEM;
 }
 
 int blk_index(const struct blkdev *dev) {
@@ -488,7 +488,7 @@ static void *flusher(void *arg) {
     (void)arg;
     while (1) {
         uint64_t fl = spin_lock_irqsave(&sched_lock);
-        sleep_until(nullptr, time_mono() + FLUSH_EVERY);
+        sleep_until(nullptr, time_get_mono() + FLUSH_EVERY);
         spin_unlock_irqrestore(&sched_lock, fl);
         blk_sync();
     }

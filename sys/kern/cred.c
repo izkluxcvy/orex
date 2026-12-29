@@ -12,7 +12,7 @@ static struct cred *cur() { return &curproc()->cred; }
 
 static int is_root() { return cur()->euid == 0; }
 
-int cred_in_group(const struct cred *c, gid_t gid, int real) {
+int cred_is_in_group(const struct cred *c, gid_t gid, int real) {
     if (gid == (real ? c->rgid : c->egid)) {
         return 1;
     }

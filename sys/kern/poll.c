@@ -72,7 +72,7 @@ static long do_poll(struct pollfd *fds, size_t n, uint64_t deadline) {
 }
 
 static uint64_t after_ns(uint64_t ns) {
-    uint64_t d = time_mono() + ns;
+    uint64_t d = time_get_mono() + ns;
     return d ? d : 1;
 }
 

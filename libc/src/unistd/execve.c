@@ -4,7 +4,7 @@
 #include <syscall.h>
 
 int execve(const char *path, char *const argv[], char *const envp[]) {
-    return (int)__syscall_ret(
+    return (int)__check_syscall(
         __syscall3(SYS_execve, (long)path, (long)argv, (long)envp));
 }
 

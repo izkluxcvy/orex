@@ -23,7 +23,7 @@ static void wake(struct waitq *wq) {
     poll_wakeup();
 }
 
-void console_size(int *rows, int *cols);
+void console_get_size(int *rows, int *cols);
 
 void serial_putc(char c);
 
@@ -80,7 +80,7 @@ struct tty *tty_fb() {
     if (!console.output) {
         tty_init(&console, console_output);
         int r, c;
-        console_size(&r, &c);
+        console_get_size(&r, &c);
         if (r && c) {
             console.ws = (struct winsize){.ws_row = (unsigned short)r,
                                           .ws_col = (unsigned short)c};
@@ -430,7 +430,7 @@ long tty_read(struct tty *t, void *ubuf, size_t n, int nonblock) {
             break;
         }
         uint64_t deadline =
-            time && (!min || t->in_len) ? time_mono() + time : 0;
+            time && (!min || t->in_len) ? time_get_mono() + time : 0;
         long r = wait_input(t, nonblock, deadline);
         if (r == 1 || r == 2 || (r == -EAGAIN && t->in_len)) {
             got = take(t, buf, n);

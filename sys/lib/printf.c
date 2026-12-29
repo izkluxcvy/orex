@@ -1,6 +1,7 @@
 #include <stdarg.h>
 
 #include <cpu.h>
+#include <kbuf.h>
 #include <printf.h>
 
 #include "cpufunc.h"
@@ -9,26 +10,31 @@
 static void (*sinks[PRINTF_MAX_SINKS])(char c);
 static int sink_count;
 
-static volatile int out_cpu = -1;
+static void print_int(struct kbuf *buf, unsigned long long value, int base,
+                      int width, char pad);
 
-static int out_lock(uint64_t *flags) {
+// One writer at a time; a CPU already writing (a fault inside printf) goes on
+// regardless.
+static volatile int printing_cpu = -1;
+
+static bool print_lock(uint64_t *flags) {
     *flags = irq_save();
-    int me = curcpu()->id;
-    if (out_cpu == me) {
-        return 0;
+    int this_cpu = curcpu()->id;
+    if (printing_cpu == this_cpu) {
+        return false;
     }
-    int free = -1;
-    while (!__atomic_compare_exchange_n(&out_cpu, &free, me, 0,
+    int expected = -1;
+    while (!__atomic_compare_exchange_n(&printing_cpu, &expected, this_cpu, 0,
                                         __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-        free = -1;
+        expected = -1;
         cpu_relax();
     }
-    return 1;
+    return true;
 }
 
-static void out_unlock(int taken, uint64_t flags) {
+static void print_unlock(bool taken, uint64_t flags) {
     if (taken) {
-        __atomic_store_n(&out_cpu, -1, __ATOMIC_RELEASE);
+        __atomic_store_n(&printing_cpu, -1, __ATOMIC_RELEASE);
     }
     irq_restore(flags);
 }
@@ -41,105 +47,45 @@ void printf_add_sink(void (*putc)(char c)) {
 
 static void emit(char c) {
     for (int i = 0; i < sink_count; i++) {
-        if (c == '\n') {
-            sinks[i]('\r');
-        }
         sinks[i](c);
     }
 }
 
-void printf_write(const char *s, size_t n) {
+// What a program wrote: n bytes, each \n as \r\n.
+void printf_write(const char *text, size_t len) {
     uint64_t flags;
-    int      taken = out_lock(&flags);
-    for (size_t i = 0; i < n; i++) {
-        emit(s[i]);
+    bool taken = print_lock(&flags);
+    for (size_t i = 0; i < len; i++) {
+        if (text[i] == '\n') {
+            emit('\r');
+        }
+        emit(text[i]);
     }
-    out_unlock(taken, flags);
+    print_unlock(taken, flags);
 }
 
-const char *digits = "0123456789abcdef";
-static void print_int(unsigned long val, int base, int width, char pad) {
-    char  buf[32];
-    char *p = buf;
-
-    do {
-        *p++ = digits[val % base];
-    } while (val /= base);
-    for (int i = (int)(p - buf); i < width; i++) {
-        emit(pad);
+// The same, as it is: for the tty, which has done its own output processing.
+void printf_write_raw(const char *text, size_t len) {
+    uint64_t flags;
+    bool taken = print_lock(&flags);
+    for (size_t i = 0; i < len; i++) {
+        emit(text[i]);
     }
-
-    while (p > buf) {
-        emit(*--p);
-    }
+    print_unlock(taken, flags);
 }
 
-void vprintf(const char *fmt, va_list args) {
+void printf_write_raw_except(void (*skip)(char c), const char *text,
+                             size_t len) {
     uint64_t flags;
-    int      taken = out_lock(&flags);
-
-    for (char *p = (char *)fmt; *p; p++) {
-        if (*p != '%') {
-            emit(*p);
-            continue;
-        }
-
-        p++;
-
-        char pad   = ' ';
-        int  width = 0;
-        if (*p == '0') {
-            pad = '0';
-            p++;
-        }
-        while (*p >= '0' && *p <= '9') {
-            width = width * 10 + (*p++ - '0');
-        }
-
-        int is_long = 0;
-        if (*p == 'l') {
-            is_long = 1;
-            p++;
-        }
-
-        switch (*p) {
-        case 'd': {
-            long val = is_long ? va_arg(args, long) : va_arg(args, int);
-            if (val < 0) {
-                emit('-');
-                val = -val;
-                width--;
+    bool taken = print_lock(&flags);
+    for (size_t i = 0; i < len; i++) {
+        for (int j = 0; j < sink_count; j++) {
+            if (sinks[j] != skip) {
+                sinks[j](text[i]);
             }
-            print_int(val, 10, width, pad);
-            break;
-        }
-        case 'u': {
-            unsigned long val = is_long ? va_arg(args, unsigned long)
-                                        : va_arg(args, unsigned int);
-            print_int(val, 10, width, pad);
-            break;
-        }
-        case 'x': {
-            unsigned long val = is_long ? va_arg(args, unsigned long)
-                                        : va_arg(args, unsigned int);
-            print_int(val, 16, width, pad);
-            break;
-        }
-        case 'p': {
-            unsigned long val = (unsigned long)va_arg(args, void *);
-            print_int(val, 16, width, '0');
-            break;
-        }
-        case 's': {
-            char *s = va_arg(args, char *);
-            while (*s) {
-                emit(*s++);
-            }
-            break;
-        }
         }
     }
-    out_unlock(taken, flags);
+    print_unlock(taken, flags);
 }
 
 void printf(const char *fmt, ...) {
@@ -149,24 +95,114 @@ void printf(const char *fmt, ...) {
     va_end(args);
 }
 
-void printf_write_raw(const char *s, size_t n) {
-    uint64_t flags;
-    int      taken = out_lock(&flags);
-    for (size_t i = 0; i < n; i++) {
-        emit(s[i]);
+static void put_char(struct kbuf *buf, char c) {
+    if (buf) {
+        kbuf_put_char(buf, c);
+    } else {
+        emit(c);
     }
-    out_unlock(taken, flags);
 }
 
-void printf_write_raw_except(void (*skip)(char c), const char *s, size_t n) {
-    uint64_t flags;
-    int      taken = out_lock(&flags);
-    for (size_t i = 0; i < n; i++) {
-        for (int k = 0; k < sink_count; k++) {
-            if (sinks[k] != skip) {
-                sinks[k](s[i]);
+// Into buf; or if it is null, to the sinks, with the lock held.
+static void format(struct kbuf *buf, const char *fmt, va_list args) {
+    for (const char *pos = fmt; *pos != '\0'; pos++) {
+        if (*pos == '\n' && !buf) {
+            emit('\r');
+        }
+        if (*pos != '%') {
+            put_char(buf, *pos);
+            continue;
+        }
+
+        // Read the flags, width and l
+        pos++;
+        char pad = ' ';
+        int width = 0;
+        if (*pos == '0') {
+            pad = '0';
+            pos++;
+        }
+        while (*pos >= '0' && *pos <= '9') {
+            width = width * 10 + (*pos++ - '0');
+        }
+        bool is_long = false;
+        if (*pos == 'l') {
+            is_long = true;
+            pos++;
+        }
+
+        // Do the conversion
+        switch (*pos) {
+        case 'd': {
+            long value = is_long ? va_arg(args, long) : va_arg(args, int);
+            if (value < 0) {
+                put_char(buf, '-');
+                value = -value;
+                width--;
             }
+            print_int(buf, value, 10, width, pad);
+            break;
+        }
+        case 'u': {
+            unsigned long value = is_long ? va_arg(args, unsigned long)
+                                          : va_arg(args, unsigned int);
+            print_int(buf, value, 10, width, pad);
+            break;
+        }
+        case 'x': {
+            unsigned long value = is_long ? va_arg(args, unsigned long)
+                                          : va_arg(args, unsigned int);
+            print_int(buf, value, 16, width, pad);
+            break;
+        }
+        case 'p': {
+            unsigned long long value = (unsigned long long)va_arg(args, void *);
+            print_int(buf, value, 16, width, pad);
+            break;
+        }
+        case 'c':
+            put_char(buf, va_arg(args, int));
+            break;
+        case 's': {
+            const char *str = va_arg(args, const char *);
+            while (*str) {
+                put_char(buf, *str++);
+            }
+            break;
+        }
         }
     }
-    out_unlock(taken, flags);
+}
+
+void vprintf(const char *fmt, va_list args) {
+    uint64_t flags;
+    bool taken = print_lock(&flags);
+    format(nullptr, fmt, args);
+    print_unlock(taken, flags);
+}
+
+void kbuf_printf(struct kbuf *buf, const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    format(buf, fmt, args);
+    va_end(args);
+}
+
+const char *digits = "0123456789abcdef";
+
+static void print_int(struct kbuf *buf, unsigned long long value, int base,
+                      int width, char pad) {
+    char text[32];
+    char *end = text;
+
+    do {
+        *end++ = digits[value % base];
+    } while (value /= base);
+    for (int printed = end - text; printed < width; printed++) {
+        put_char(buf, pad);
+    }
+
+    while (end > text) {
+        put_char(buf, *--end);
+    }
 }

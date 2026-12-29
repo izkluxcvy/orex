@@ -6,11 +6,11 @@
 #include <syscall.h>
 
 ssize_t readv(int fd, const struct iovec *iov, int count) {
-    return __syscall_ret(__scp3(SYS_readv, fd, (long)iov, count));
+    return __check_syscall(__syscall_cp3(SYS_readv, fd, (long)iov, count));
 }
 
 ssize_t writev(int fd, const struct iovec *iov, int count) {
-    return __syscall_ret(__scp3(SYS_writev, fd, (long)iov, count));
+    return __check_syscall(__syscall_cp3(SYS_writev, fd, (long)iov, count));
 }
 
 static ssize_t at(int fd, const struct iovec *iov, int count, off_t off,

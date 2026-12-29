@@ -723,7 +723,7 @@ long sys_rt_sigtimedwait(const uint64_t *uset, struct siginfo *uinfo,
     }
     uint64_t deadline = 0;
     if (utimeout) {
-        deadline = time_mono() + (uint64_t)(ts.sec * NSEC + ts.nsec);
+        deadline = time_get_mono() + (uint64_t)(ts.sec * NSEC + ts.nsec);
     }
     set &= ~UNBLOCKABLE;
 

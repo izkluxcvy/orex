@@ -140,8 +140,8 @@ char *tempnam(const char *dir, const char *pfx) {
 }
 
 int fexecve(int fd, char *const argv[], char *const envp[]) {
-    return (int)__syscall_ret(__syscall5(SYS_execveat, fd, (long)"", (long)argv,
-                                         (long)envp, AT_EMPTY_PATH));
+    return (int)__check_syscall(__syscall5(
+        SYS_execveat, fd, (long)"", (long)argv, (long)envp, AT_EMPTY_PATH));
 }
 
 int posix_close(int fd, int flag) {

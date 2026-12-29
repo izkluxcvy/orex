@@ -201,7 +201,7 @@ int pty_open_master(int flags, struct file **out) {
     spin_unlock_irqrestore(&sched_lock, lf);
 
     // Make file and terminal
-    struct file *f = file_new(&master_ops, flags, pty);
+    struct file *f = file_create(&master_ops, flags, pty);
     if (!f) {
         pty->used = false;
         return -ENOMEM;
@@ -295,7 +295,7 @@ int pty_open_slave(int index, int flags, struct file **out) {
     }
 
     // Make its file
-    if (!(*out = file_new(&slave_ops, flags, pt))) {
+    if (!(*out = file_create(&slave_ops, flags, pt))) {
         lf = spin_lock_irqsave(&sched_lock);
         pt->slaves--;
         release_if_done(pt);
@@ -325,6 +325,6 @@ struct tty *pty_tty(int index) { return &ptys[index].tty; }
 
 void tty_used(struct file *f) {
     if (f->vnode) {
-        f->vnode->atime = time_real() / NSEC;
+        f->vnode->atime = time_get_real() / NSEC;
     }
 }

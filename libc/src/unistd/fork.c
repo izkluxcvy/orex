@@ -46,7 +46,7 @@ pid_t _Fork() {
         __pthread_robust_init(self);
         __libc_threads.threads_minus_1 = 0;
     }
-    return (pid_t)__syscall_ret(pid);
+    return (pid_t)__check_syscall(pid);
 }
 
 pid_t fork() {
@@ -80,5 +80,5 @@ pid_t fork() {
     if (pid != 0) {
         __unlock(&lock);
     }
-    return (pid_t)__syscall_ret(pid);
+    return (pid_t)__check_syscall(pid);
 }

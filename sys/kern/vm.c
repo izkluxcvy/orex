@@ -18,7 +18,7 @@
 
 #define MMAP_TOP (USER_STACK_TOP - USER_STACK_MAX - MMAP_GAP)
 
-static uintptr_t page_up(uintptr_t v) {
+static uintptr_t page_round_up(uintptr_t v) {
     return (v + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
 }
 
@@ -50,7 +50,7 @@ static void area_dup(struct vm_area *a) {
     }
 }
 
-static struct vm_area *area_find(struct vmspace *vm, uintptr_t va) {
+static struct vm_area *find_area(struct vmspace *vm, uintptr_t va) {
     for (struct vm_area *a = vm->areas; a && a->start <= va; a = a->next) {
         if (va < a->end) {
             return a;
@@ -59,16 +59,16 @@ static struct vm_area *area_find(struct vmspace *vm, uintptr_t va) {
     return nullptr;
 }
 
-static int range_free(struct vmspace *vm, uintptr_t start, uintptr_t end) {
+static bool is_range_free(struct vmspace *vm, uintptr_t start, uintptr_t end) {
     for (struct vm_area *a = vm->areas; a && a->start < end; a = a->next) {
         if (a->end > start) {
-            return 0;
+            return false;
         }
     }
-    return 1;
+    return true;
 }
 
-static uintptr_t find_free(struct vmspace *vm, size_t len) {
+static uintptr_t find_free_range(struct vmspace *vm, size_t len) {
     uintptr_t best = 0, lo = USER_BASE, top = vm->mmap_top;
     struct vm_area *a = vm->areas;
     while (lo < top) {
@@ -92,7 +92,7 @@ static struct vm_area *split(struct vm_area *a, uintptr_t at) {
     }
     *b = *a;
     b->start = at;
-    b->off += at - a->start;
+    b->offset += at - a->start;
     area_dup(b);
     a->end = at;
     a->next = b;
@@ -178,7 +178,7 @@ static int mergeable(struct vm_area *a, int prot) {
 
 int vm_map(struct vmspace *vm, uintptr_t start, uintptr_t end, int prot,
            struct vnode *vn, uint64_t off, uintptr_t file_end) {
-    if (!range_free(vm, start, end)) {
+    if (!is_range_free(vm, start, end)) {
         return -EINVAL;
     }
     struct vm_area **pp = &vm->areas, *prev = nullptr;
@@ -210,7 +210,7 @@ int vm_map(struct vmspace *vm, uintptr_t start, uintptr_t end, int prot,
                           .end = end,
                           .prot = prot,
                           .vn = vn ? vnode_ref(vn) : nullptr,
-                          .off = off,
+                          .offset = off,
                           .file_end = file_end,
                           .maxprot = PROT_READ | PROT_WRITE | PROT_EXEC,
                           .next = next};
@@ -218,10 +218,10 @@ int vm_map(struct vmspace *vm, uintptr_t start, uintptr_t end, int prot,
     return 0;
 }
 
-static int map_shared(struct vmspace *vm, uintptr_t start, uintptr_t end,
+static int map_object(struct vmspace *vm, uintptr_t start, uintptr_t end,
                       int prot, int maxprot, struct vnode *vn, struct vobj *obj,
                       uint64_t off) {
-    if (!range_free(vm, start, end)) {
+    if (!is_range_free(vm, start, end)) {
         return -EINVAL;
     }
     struct vm_area *a = kmalloc(sizeof(*a));
@@ -236,7 +236,7 @@ static int map_shared(struct vmspace *vm, uintptr_t start, uintptr_t end,
                           .end = end,
                           .prot = prot,
                           .vn = vn ? vnode_ref(vn) : nullptr,
-                          .off = off,
+                          .offset = off,
                           .obj = obj,
                           .vm = vm,
                           .maxprot = maxprot,
@@ -314,7 +314,7 @@ static int vm_protect(struct vmspace *vm, uintptr_t start, uintptr_t end,
 }
 
 static int fault_locked(struct vmspace *vm, uintptr_t va, int access) {
-    struct vm_area *a = area_find(vm, va);
+    struct vm_area *a = find_area(vm, va);
     if (!a) {
         return -EFAULT;
     }
@@ -346,7 +346,7 @@ static int fault_locked(struct vmspace *vm, uintptr_t va, int access) {
     }
 
     if (a->obj) {
-        uint64_t idx = (a->off + (page - a->start)) / PAGE_SIZE;
+        uint64_t idx = (a->offset + (page - a->start)) / PAGE_SIZE;
         if (a->vn && idx * PAGE_SIZE >= a->vn->size) {
             return -EIO;
         }
@@ -367,7 +367,7 @@ static int fault_locked(struct vmspace *vm, uintptr_t va, int access) {
     if (a->vn && page < a->file_end) {
         size_t n =
             a->file_end - page < PAGE_SIZE ? a->file_end - page : PAGE_SIZE;
-        if (vnode_read(a->vn, kva, n, a->off + (page - a->start)) < 0) {
+        if (vnode_read(a->vn, kva, n, a->offset + (page - a->start)) < 0) {
             pmm_free_page(pa);
             return -EIO;
         }
@@ -423,7 +423,7 @@ int vm_write(struct vmspace *vm, uintptr_t va, const void *src, size_t len) {
     return 0;
 }
 
-static int user_range(uintptr_t addr, size_t size) {
+static bool is_user_range(uintptr_t addr, size_t size) {
     return !(addr & (PAGE_SIZE - 1)) && addr >= USER_BASE && size &&
            size <= USER_TOP - addr;
 }
@@ -436,7 +436,7 @@ static uint64_t mapped(struct vmspace *vm) {
     return n;
 }
 
-static int as_allows(struct vmspace *vm, uint64_t size) {
+static bool can_map_more(struct vmspace *vm, uint64_t size) {
     uint64_t lim = rlimit_cur(RLIMIT_AS);
     return lim == RLIM_INFINITY || mapped(vm) + size <= lim;
 }
@@ -446,7 +446,7 @@ static long do_mmap(uintptr_t addr, size_t len, long prot, long flags, long fd,
     struct proc *p = curproc();
     struct vmspace *vm = p->vm;
     long type = flags & (MAP_SHARED | MAP_PRIVATE);
-    size_t size = page_up(len);
+    size_t size = page_round_up(len);
     if (!len || (prot & ~7L) || (type != MAP_SHARED && type != MAP_PRIVATE) ||
         (off & (PAGE_SIZE - 1))) {
         return -EINVAL;
@@ -476,28 +476,29 @@ static long do_mmap(uintptr_t addr, size_t len, long prot, long flags, long fd,
         }
     }
 
-    if (!as_allows(vm, size)) {
+    if (!can_map_more(vm, size)) {
         return -ENOMEM;
     }
     if (flags & MAP_FIXED) {
-        if (!user_range(addr, size)) {
+        if (!is_user_range(addr, size)) {
             return -EINVAL;
         }
         int err = vm_unmap(vm, addr, addr + size);
         if (err) {
             return err;
         }
-    } else if (!user_range(addr, size) || !range_free(vm, addr, addr + size)) {
-        if (!(addr = find_free(vm, size))) {
+    } else if (!is_user_range(addr, size) ||
+               !is_range_free(vm, addr, addr + size)) {
+        if (!(addr = find_free_range(vm, size))) {
             return -ENOMEM;
         }
     }
     if (type == MAP_SHARED) {
-        struct vobj *obj = vn ? vfs_vobj(vn) : vobj_new(nullptr);
+        struct vobj *obj = vn ? vfs_vobj(vn) : vobj_create(nullptr);
         if (!obj) {
             return -ENOMEM;
         }
-        int err = map_shared(vm, addr, addr + size, (int)prot, maxprot, vn, obj,
+        int err = map_object(vm, addr, addr + size, (int)prot, maxprot, vn, obj,
                              (uint64_t)off);
         if (err) {
             vobj_put(obj);
@@ -515,7 +516,7 @@ static long do_msync(uintptr_t addr, size_t len, long flags) {
         return -EINVAL;
     }
     struct vmspace *vm = curproc()->vm;
-    uintptr_t end = addr + page_up(len);
+    uintptr_t end = addr + page_round_up(len);
     uintptr_t covered = addr;
     for (struct vm_area *a = vm->areas; a && covered < end; a = a->next) {
         if (a->end > covered && a->start <= covered) {
@@ -543,10 +544,10 @@ void vm_futex_key(struct vmspace *vm, uintptr_t addr, int private, void **space,
         return;
     }
     mutex_lock(&vm->lock);
-    struct vm_area *a = area_find(vm, addr);
+    struct vm_area *a = find_area(vm, addr);
     if (a && a->obj) {
         *space = a->obj;
-        *off = a->off + (addr - a->start);
+        *off = a->offset + (addr - a->start);
     }
     mutex_unlock(&vm->lock);
 }
@@ -556,12 +557,12 @@ static long do_brk(uintptr_t addr) {
     if (addr < vm->brk_base || addr > vm->mmap_top) {
         return (long)vm->brk;
     }
-    uintptr_t old = page_up(vm->brk);
-    uintptr_t new = page_up(addr);
+    uintptr_t old = page_round_up(vm->brk);
+    uintptr_t new = page_round_up(addr);
     uint64_t data = rlimit_cur(RLIMIT_DATA);
     if (new > old) {
         if ((data != RLIM_INFINITY && addr - vm->brk_base > data) ||
-            !as_allows(vm, new - old) || !range_free(vm, old, new) ||
+            !can_map_more(vm, new - old) || !is_range_free(vm, old, new) ||
             vm_map(vm, old, new, PROT_READ | PROT_WRITE, nullptr, 0, 0)) {
             return (long)vm->brk;
         }

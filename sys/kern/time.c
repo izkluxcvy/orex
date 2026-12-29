@@ -20,7 +20,7 @@
 static uint64_t boot_cycles, hz;
 static int64_t real_offset;
 
-uint64_t time_mono() {
+uint64_t time_get_mono() {
     if (!hz) {
         return 0;
     }
@@ -28,22 +28,23 @@ uint64_t time_mono() {
     return d / hz * NSEC + d % hz * NSEC / hz;
 }
 
-int64_t time_real() { return (int64_t)time_mono() + real_offset; }
+int64_t time_get_real() { return (int64_t)time_get_mono() + real_offset; }
 
 void time_init() {
     hz = machdep_cycles_hz();
     boot_cycles = machdep_cycles();
-    real_offset = (int64_t)rtc_read() * NSEC - (int64_t)time_mono();
-    printf("time: %ld seconds since the epoch\n", (long)(time_real() / NSEC));
+    real_offset = (int64_t)rtc_read() * NSEC - (int64_t)time_get_mono();
+    printf("time: %ld seconds since the epoch\n",
+           (long)(time_get_real() / NSEC));
 }
 
 static uint64_t thread_cpu(struct thread *t) {
     return t->cpu_ns +
-           (t->state == THREAD_RUNNING ? time_mono() - t->start_ns : 0);
+           (t->state == THREAD_RUNNING ? time_get_mono() - t->start_ns : 0);
 }
 
 void time_switch(struct thread *prev, struct thread *next) {
-    uint64_t now = time_mono();
+    uint64_t now = time_get_mono();
     prev->cpu_ns += now - prev->start_ns;
     next->start_ns = now;
 }
@@ -67,13 +68,13 @@ static int clock_read(long clock, int64_t *ns) {
     switch (clock) {
     case CLOCK_REALTIME:
     case CLOCK_REALTIME_COARSE:
-        *ns = time_real();
+        *ns = time_get_real();
         return 0;
     case CLOCK_MONOTONIC:
     case CLOCK_MONOTONIC_RAW:
     case CLOCK_MONOTONIC_COARSE:
     case CLOCK_BOOTTIME:
-        *ns = (int64_t)time_mono();
+        *ns = (int64_t)time_get_mono();
         return 0;
     case CLOCK_THREAD_CPUTIME_ID:
         *ns = (int64_t)thread_cpu(curthread);
@@ -109,7 +110,11 @@ static int is_cpu_clock(long clock) {
            clock == CLOCK_THREAD_CPUTIME_ID || clock < 0;
 }
 
-static int get_ts(const struct k_timespec *u, int64_t *ns) {
+int64_t timespec_to_ns(struct k_timespec ts) {
+    return ts.sec > INT64_MAX / NSEC - 1 ? INT64_MAX : ts.sec * NSEC + ts.nsec;
+}
+
+int copy_timespec_in(const struct k_timespec *u, int64_t *ns) {
     struct k_timespec ts;
     if (copy_from_user(&ts, u, sizeof(ts)) != 0) {
         return -EFAULT;
@@ -117,7 +122,7 @@ static int get_ts(const struct k_timespec *u, int64_t *ns) {
     if (ts.sec < 0 || ts.nsec < 0 || ts.nsec >= NSEC) {
         return -EINVAL;
     }
-    *ns = ts.sec > INT64_MAX / NSEC - 1 ? INT64_MAX : ts.sec * NSEC + ts.nsec;
+    *ns = timespec_to_ns(ts);
     return 0;
 }
 
@@ -275,7 +280,7 @@ static void cpu_limit(struct proc *p) {
 
 void time_tick(int user) {
     uint64_t flags = spin_lock_irqsave(&sched_lock);
-    uint64_t now = time_mono();
+    uint64_t now = time_get_mono();
     while (armed && armed->when <= now) {
         struct ktimer *t = armed;
         armed = t->next;
@@ -304,7 +309,7 @@ int sleep_until(struct waitq *wq, uint64_t deadline) {
         waitq_init(&own);
         wq = &own;
     }
-    if (deadline <= time_mono()) {
+    if (deadline <= time_get_mono()) {
         return -ETIMEDOUT;
     }
     t->timed_out = 0;
@@ -341,7 +346,7 @@ static void clock_was_set() {
 
 long sys_clock_settime(long clock, const struct k_timespec *uts) {
     int64_t ns;
-    int err = get_ts(uts, &ns);
+    int err = copy_timespec_in(uts, &ns);
     if (err) {
         return err;
     }
@@ -352,7 +357,7 @@ long sys_clock_settime(long clock, const struct k_timespec *uts) {
         return -EPERM;
     }
     uint64_t flags = spin_lock_irqsave(&sched_lock);
-    real_offset = ns - (int64_t)time_mono();
+    real_offset = ns - (int64_t)time_get_mono();
     clock_was_set();
     spin_unlock_irqrestore(&sched_lock, flags);
     return 0;
@@ -361,14 +366,14 @@ long sys_clock_settime(long clock, const struct k_timespec *uts) {
 // --- Sleep -------------------------------------------------------------------
 
 static long sleep_for(int64_t ns, struct k_timespec *urem) {
-    uint64_t deadline = time_mono() + (uint64_t)ns;
+    uint64_t deadline = time_get_mono() + (uint64_t)ns;
     uint64_t flags = spin_lock_irqsave(&sched_lock);
     int r;
     while ((r = sleep_until(nullptr, deadline)) == 0) {
     }
     spin_unlock_irqrestore(&sched_lock, flags);
     if (r == -EINTR) {
-        uint64_t now = time_mono();
+        uint64_t now = time_get_mono();
         if (urem &&
             put_ts(urem, now < deadline ? (int64_t)(deadline - now) : 0) != 0) {
             return -EFAULT;
@@ -380,7 +385,7 @@ static long sleep_for(int64_t ns, struct k_timespec *urem) {
 
 long sys_nanosleep(const struct k_timespec *ureq, struct k_timespec *urem) {
     int64_t ns;
-    int err = get_ts(ureq, &ns);
+    int err = copy_timespec_in(ureq, &ns);
     return err ? err : sleep_for(ns, urem);
 }
 
@@ -394,7 +399,7 @@ long sys_clock_nanosleep(long clock, long flags, const struct k_timespec *ureq,
     if (is_cpu_clock(clock)) {
         return clock == CLOCK_THREAD_CPUTIME_ID ? -EINVAL : -EOPNOTSUPP;
     }
-    if ((err = get_ts(ureq, &ns)) != 0) {
+    if ((err = copy_timespec_in(ureq, &ns)) != 0) {
         return err;
     }
     if (!(flags & TIMER_ABSTIME)) {
@@ -411,7 +416,7 @@ long sys_clock_nanosleep(long clock, long flags, const struct k_timespec *ureq,
     int r = 0;
     while (!r) {
         uint64_t when = kt.abs_real ? to_mono(ns) : (uint64_t)ns;
-        if (when <= time_mono()) {
+        if (when <= time_get_mono()) {
             break;
         }
         curthread->timed_out = 0;
@@ -454,7 +459,7 @@ static void itimer_get(struct proc *p, int which, struct k_itimerval *out) {
     if (which == ITIMER_REAL) {
         struct ktimer *t = p->itimer_real;
         if (t && t->armed) {
-            uint64_t now = time_mono();
+            uint64_t now = time_get_mono();
             left = t->when > now ? t->when - now : 1;
             interval = t->interval;
         }
@@ -513,7 +518,7 @@ long sys_setitimer(long which, const void *unew, void *uold) {
             disarm(p->itimer_real);
             p->itimer_real->interval = interval;
             if (value) {
-                arm(p->itimer_real, time_mono() + value);
+                arm(p->itimer_real, time_get_mono() + value);
             }
         } else {
             p->itimer_left[which] = value;
@@ -609,7 +614,7 @@ static struct ktimer *timer_of(long id) {
 }
 
 static void timer_get(struct ktimer *t, struct k_itimerspec *out) {
-    uint64_t now = time_mono();
+    uint64_t now = time_get_mono();
     int64_t left = t->armed ? (int64_t)(t->when > now ? t->when - now : 1) : 0;
     *out = (struct k_itimerspec){
         {(int64_t)t->interval / NSEC, (int64_t)t->interval % NSEC},
@@ -640,7 +645,7 @@ long sys_timer_settime(long id, long tflags, const void *unew, void *uold) {
     if (value) {
         uint64_t when;
         if (!(tflags & TIMER_ABSTIME)) {
-            when = time_mono() + (uint64_t)value;
+            when = time_get_mono() + (uint64_t)value;
         } else if (t->clock == CLOCK_REALTIME) {
             t->abs_real = 1;
             t->real_when = value;
@@ -745,7 +750,7 @@ long sys_times(void *utms) {
     if (utms && copy_to_user(utms, tms, sizeof(tms)) != 0) {
         return -EFAULT;
     }
-    return (long)(time_mono() / (NSEC / CLK_TCK));
+    return (long)(time_get_mono() / (NSEC / CLK_TCK));
 }
 
 struct k_rusage {
