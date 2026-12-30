@@ -35,7 +35,7 @@ static struct attr defaults() {
 
 static int start(void *arg) {
     struct pthread *self = arg;
-    __pthread_robust_init(self);
+    __pthread_init_robust(self);
     while (self->sched_hold == 1) {
         __timedwait(&self->sched_hold, 1, CLOCK_MONOTONIC, nullptr, 0);
     }
@@ -51,7 +51,7 @@ int pthread_create(pthread_t *__restrict res,
         __syscall0(SYS_geteuid) != 0) {
         return EPERM;
     }
-    size_t tls = (__tls_area_size() + PAGE - 1) & ~(PAGE - 1);
+    size_t tls = (__tls_get_area_size() + PAGE - 1) & ~(PAGE - 1);
     size_t guard = a.stackaddr ? 0 : (a.guardsize + PAGE - 1) & ~(PAGE - 1);
     size_t stack = a.stackaddr ? 0 : (a.stacksize + PAGE - 1) & ~(PAGE - 1);
     size_t size = guard + stack + tls;

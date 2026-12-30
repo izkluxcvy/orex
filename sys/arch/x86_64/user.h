@@ -13,14 +13,15 @@ void context_set_tls(uint64_t base);
 
 void fpu_init();
 void fpu_init_cpu();
-void context_fpu_init(struct thread *t);
+// the state a new program starts with
+void context_fpu_init(struct thread *thread);
 void context_fpu_switch(struct thread *prev, struct thread *next);
 
 void context_setup_fork(struct thread *child);
 void context_setup_clone(struct thread *child, uintptr_t sp, uintptr_t tls,
-                         int set_tls);
+                         bool set_tls);
 
-void context_exec(uint64_t rip, uint64_t rsp);
+void context_start_program(uint64_t rip, uint64_t rsp);
 
 struct k_sigaction;
 struct k_stack;
@@ -30,12 +31,12 @@ int signal_frame_push(void *frame, const struct k_sigaction *act,
                       const struct siginfo *info, uint64_t blocked,
                       const struct k_stack *alt);
 int signal_frame_pop(void *frame, uint64_t *blocked, struct k_stack *alt,
-                     long *rax);
+                     long *retval);
 
-int frame_is_syscall(void *frame);
-long frame_retval(void *frame);
-void frame_set_retval(void *frame, long v);
+bool frame_is_syscall(void *frame);
+long frame_get_retval(void *frame);
+void frame_set_retval(void *frame, long value);
 void frame_restart_syscall(void *frame, long nr);
-uintptr_t frame_user_sp(void *frame);
+uintptr_t frame_get_user_sp(void *frame);
 
 long sys_arch_prctl(long code, uintptr_t addr);

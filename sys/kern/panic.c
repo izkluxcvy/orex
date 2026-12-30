@@ -15,13 +15,12 @@
 
 [[noreturn]] void panic(const char *fmt, ...) {
     (void)irq_save();
-
+    // Print the message
     va_list args;
     va_start(args, fmt);
     printf("\npanic: ");
     vprintf(fmt, args);
     va_end(args);
     printf("\n");
-
     hang();
 }

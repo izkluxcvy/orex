@@ -46,7 +46,7 @@ struct pthread {
     int tsd_used;
     struct __locale_struct *locale;
     void **dtv;
-    size_t dtv_n;
+    size_t dtv_count;
     volatile int sched_hold;
 };
 
@@ -63,21 +63,21 @@ extern struct __libc_threads __libc_threads;
 #define TLS_MODULES_MAX 256
 struct tls_module {
     const void *image;
-    size_t filesz, size, align, offset;
+    size_t image_size, size, align, offset;
 };
 #define __TLS_HIDDEN __attribute__((visibility("hidden")))
-extern struct tls_module __tls_mods[TLS_MODULES_MAX] __TLS_HIDDEN;
-extern size_t __tls_nmods __TLS_HIDDEN, __tls_nstatic __TLS_HIDDEN,
+extern struct tls_module __tls_modules[TLS_MODULES_MAX] __TLS_HIDDEN;
+extern size_t __tls_module_count __TLS_HIDDEN, __tls_static_count __TLS_HIDDEN,
     __tls_size __TLS_HIDDEN, __tls_align __TLS_HIDDEN;
-__TLS_HIDDEN size_t __tls_add_static(const void *image, size_t filesz,
-                                     size_t memsz, size_t align);
-__TLS_HIDDEN size_t __tls_add_dynamic(const void *image, size_t filesz,
-                                      size_t memsz, size_t align);
+__TLS_HIDDEN size_t __tls_add_static(const void *image, size_t image_size,
+                                     size_t size, size_t align);
+__TLS_HIDDEN size_t __tls_add_dynamic(const void *image, size_t image_size,
+                                      size_t size, size_t align);
 void *__tls_get_addr(void *ti);
 __attribute__((weak)) void __tls_free_dynamic(struct pthread *self);
 
 __TLS_HIDDEN struct pthread *__tls_place(void *mem, size_t size);
-__TLS_HIDDEN size_t __tls_area_size();
+__TLS_HIDDEN size_t __tls_get_area_size();
 
 #define FUTEX_WAIT_BITSET_PRIVATE (9 | 128)
 #define FUTEX_WAKE_PRIVATE        (1 | 128)
@@ -119,7 +119,7 @@ void __unlock_p(volatile int *l, int shared);
 #define FUTEX_OWNER_DIED 0x40000000u
 #define FUTEX_TID_MASK   0x3fffffffu
 
-void __pthread_robust_init(struct pthread *self);
+void __pthread_init_robust(struct pthread *self);
 
 static inline void __block_signals(sigset_t *old) {
     sigset_t all;

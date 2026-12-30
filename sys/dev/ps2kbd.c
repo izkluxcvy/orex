@@ -9,8 +9,8 @@
 #include "trap.h"
 
 #define PS2_DATA   0x60
-#define PS2_STATUS 0x64
-#define PS2_CMD    0x64
+#define PS2_STATUS 0x64 // read
+#define PS2_CMD    0x64 // write
 
 #define STATUS_OUT_FULL 0x01
 #define STATUS_IN_FULL  0x02
@@ -22,7 +22,7 @@
 #define CMD_ENABLE_PORT1  0xae
 
 #define CONFIG_PORT1_IRQ   0x01
-#define CONFIG_PORT1_CLOCK 0x10
+#define CONFIG_PORT1_CLOCK 0x10 // set = disabled
 #define CONFIG_TRANSLATE   0x40
 
 #define KBD_ENABLE_SCAN 0xf4
@@ -36,48 +36,49 @@
 #define SC_EXT    0xe0
 #define SC_BREAK  0x80
 
+// clang-format off
 static const char keymap[128] = {
-    0,   27,  '1',  '2',  '3',  '4', '5', '6',  '7', '8', '9', '0',
-    '-', '=', 0x7f, '\t', 'q',  'w', 'e', 'r',  't', 'y', 'u', 'i',
-    'o', 'p', '[',  ']',  '\r', 0,   'a', 's',  'd', 'f', 'g', 'h',
-    'j', 'k', 'l',  ';',  '\'', '`', 0,   '\\', 'z', 'x', 'c', 'v',
-    'b', 'n', 'm',  ',',  '.',  '/', 0,   '*',  0,   ' ',
+    0,    27,  '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', 0x7f, '\t',
+    'q',  'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\r', 0,   'a',  's',
+    'd',  'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`', 0,  '\\', 'z', 'x', 'c',  'v',
+    'b',  'n', 'm', ',', '.', '/', 0,   '*', 0,   ' ',
 };
 static const char keymap_shift[128] = {
-    0,   27,  '!',  '@',  '#',  '$', '%', '^', '&', '*', '(', ')',
-    '_', '+', 0x7f, '\t', 'Q',  'W', 'E', 'R', 'T', 'Y', 'U', 'I',
-    'O', 'P', '{',  '}',  '\r', 0,   'A', 'S', 'D', 'F', 'G', 'H',
-    'J', 'K', 'L',  ':',  '"',  '~', 0,   '|', 'Z', 'X', 'C', 'V',
-    'B', 'N', 'M',  '<',  '>',  '?', 0,   '*', 0,   ' ',
+    0,    27,  '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+', 0x7f, '\t',
+    'Q',  'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', '\r', 0,   'A',  'S',
+    'D',  'F', 'G', 'H', 'J', 'K', 'L', ':', '"', '~', 0,   '|', 'Z', 'X', 'C',  'V',
+    'B',  'N', 'M', '<', '>', '?', 0,   '*', 0,   ' ',
 };
+// clang-format on
 
-static int shift, ctrl, caps, extended;
+static bool is_shift_down, is_ctrl_down, is_caps_on, next_is_extended;
 
-static const char *special(int ext, uint8_t code) {
-    if (ext) {
+// The keys that send sequences, as terminfo's "orex" has them.
+static const char *get_sequence(bool is_extended, uint8_t code) {
+    if (is_extended) {
         switch (code) {
         case 0x48:
-            return "\033[A]";
+            return "\033[A";
         case 0x50:
-            return "\033[B]";
+            return "\033[B";
         case 0x4d:
-            return "\033[C]";
+            return "\033[C";
         case 0x4b:
-            return "\033[D]";
+            return "\033[D";
         case 0x47:
-            return "\033[1~]";
+            return "\033[1~";
         case 0x52:
-            return "\033[2~]";
+            return "\033[2~";
         case 0x53:
-            return "\033[3~]";
+            return "\033[3~";
         case 0x4f:
-            return "\033[4~]";
+            return "\033[4~";
         case 0x49:
-            return "\033[5~]";
+            return "\033[5~";
         case 0x51:
-            return "\033[6~]";
+            return "\033[6~";
         case 0x1c:
-            return "\r";
+            return "\r"; // the keypad's Enter
         case 0x35:
             return "/";
         }
@@ -112,105 +113,124 @@ static const char *special(int ext, uint8_t code) {
     return nullptr;
 }
 
-static void wait_write() {
+static void wait_writable() {
     for (int i = 0; i < 100000 && (inb(PS2_STATUS) & STATUS_IN_FULL); i++) {
     }
 }
 
-static int wait_read() {
+static bool wait_readable() {
     for (int i = 0; i < 100000; i++) {
         if (inb(PS2_STATUS) & STATUS_OUT_FULL) {
-            return 1;
+            return true;
         }
     }
-    return 0;
+    return false;
 }
 
-static void command(uint8_t cmd) {
-    wait_write();
-    outb(PS2_CMD, cmd);
+static void send_command(uint8_t command) {
+    wait_writable();
+    outb(PS2_CMD, command);
 }
 
-static void key(uint8_t sc) {
-    if (sc == SC_EXT) {
-        extended = 1;
-        return;
-    }
-    int ext  = extended;
-    extended = 0;
-
-    int     down = !(sc & SC_BREAK);
-    uint8_t code = sc & ~SC_BREAK;
-
-    if (code == SC_LSHIFT || code == SC_RSHIFT) {
-        shift = down;
-        return;
-    }
-    if (code == SC_CTRL) {
-        ctrl = down;
-        return;
-    }
-    if (!down) {
-        return;
-    }
-    const char *seq = special(ext, code);
-    if (seq) {
-        for (; *seq; seq++) {
-            tty_input(tty_fb(), *seq);
-        }
-        return;
-    }
-    if (ext) {
-        return;
-    }
-    if (code == SC_CAPS) {
-        caps = !caps;
-        return;
-    }
-
-    char c = (shift ? keymap_shift : keymap)[code];
-    if (caps && c >= 'a' && c <= 'z') {
+// What a key with no sequence types, with Shift, Caps Lock and Ctrl as they
+// are; 0 for none.
+static char get_char(uint8_t code) {
+    char c = (is_shift_down ? keymap_shift : keymap)[code];
+    if (is_caps_on && c >= 'a' && c <= 'z') {
         c -= 'a' - 'A';
-    } else if (caps && c >= 'A' && c <= 'Z') {
+    } else if (is_caps_on && c >= 'A' && c <= 'Z') {
         c += 'a' - 'A';
     }
-    if (ctrl && c) {
-        c &= 0x1f;
+    return is_ctrl_down ? c & 0x1f : c; // Ctrl keeps the low 5 bits
+}
+
+static void handle_key(uint8_t scancode) {
+    // E0: an extended key comes next
+    if (scancode == SC_EXT) {
+        next_is_extended = true;
+        return;
     }
+    bool is_extended = next_is_extended;
+    next_is_extended = false;
+
+    // Split pressed or released, and which key
+    bool is_pressed = !(scancode & SC_BREAK);
+    uint8_t code = scancode & ~SC_BREAK;
+
+    // Shift and Ctrl: their state
+    // E0 2A is a fake one
+    if (!is_extended && (code == SC_LSHIFT || code == SC_RSHIFT)) {
+        is_shift_down = is_pressed;
+        return;
+    }
+    if (code == SC_CTRL) { // left, or right with the E0 prefix
+        is_ctrl_down = is_pressed;
+        return;
+    }
+
+    // Released: nothing more
+    if (!is_pressed) {
+        return;
+    }
+
+    // Send a sequence for special keys
+    const char *sequence = get_sequence(is_extended, code);
+    if (sequence) {
+        for (; *sequence; sequence++) {
+            tty_input(tty_get_fb(), *sequence);
+        }
+        return;
+    }
+    if (is_extended) {
+        return;
+    }
+
+    // Flip Caps Lock
+    if (code == SC_CAPS) {
+        is_caps_on = !is_caps_on;
+        return;
+    }
+
+    // Pass its character to the terminal
+    char c = get_char(code);
     if (c) {
-        tty_input(tty_fb(), c);
+        tty_input(tty_get_fb(), c);
     }
 }
 
-static void ps2kbd_irq(struct trapframe *tf) {
-    (void)tf;
+static void ps2kbd_irq(struct trapframe *frame) {
+    (void)frame;
     while (inb(PS2_STATUS) & STATUS_OUT_FULL) {
-        key(inb(PS2_DATA));
+        handle_key(inb(PS2_DATA));
     }
 }
 
 void ps2kbd_init() {
-    command(CMD_DISABLE_PORT1);
-    command(CMD_DISABLE_PORT2);
+    // Turn both ports off; drain the buffer
+    send_command(CMD_DISABLE_PORT1);
+    send_command(CMD_DISABLE_PORT2);
     while (inb(PS2_STATUS) & STATUS_OUT_FULL) {
         inb(PS2_DATA);
     }
 
-    command(CMD_READ_CONFIG);
-    uint8_t config = wait_read() ? inb(PS2_DATA) : 0;
+    // Turn on interrupts and translation in the config
+    send_command(CMD_READ_CONFIG);
+    uint8_t config = wait_readable() ? inb(PS2_DATA) : 0;
     config |= CONFIG_PORT1_IRQ | CONFIG_TRANSLATE;
     config &= ~CONFIG_PORT1_CLOCK;
-    command(CMD_WRITE_CONFIG);
-    wait_write();
+    send_command(CMD_WRITE_CONFIG);
+    wait_writable();
     outb(PS2_DATA, config);
 
-    command(CMD_ENABLE_PORT1);
-    wait_write();
+    // Turn port 1 on; start scanning
+    send_command(CMD_ENABLE_PORT1);
+    wait_writable();
     outb(PS2_DATA, KBD_ENABLE_SCAN);
-    if (wait_read()) {
-        inb(PS2_DATA);
+    if (wait_readable()) {
+        inb(PS2_DATA); // ack
     }
 
+    // Register its interrupt
     irq_register(IRQ_VECTOR_ISA + KBD_IRQ, ps2kbd_irq);
     ioapic_route_isa(KBD_IRQ, IRQ_VECTOR_ISA + KBD_IRQ);
     printf("ps2kbd: initialized\n");

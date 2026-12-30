@@ -10,201 +10,239 @@
 #include <ramfs.h>
 #include <vfs.h>
 
-#define NEWC_HEADER 110
+// cpio's "newc" header: a magic, and thirteen numbers of 8 hex digits, not
+// ending in NUL.
+struct newc_header {
+    char magic[6]; // "070701"
+    char ino[8], mode[8], uid[8], gid[8], nlink[8], mtime[8], file_size[8];
+    char dev_major[8], dev_minor[8], rdev_major[8], rdev_minor[8];
+    char name_size[8]; // with its NUL
+    char checksum[8];
+};
+
+static_assert(sizeof(struct newc_header) == 110);
 
 struct rnode {
-    const char    *path;
-    const char    *name;
-    size_t         name_len;
-    uint32_t       mode;
-    uint32_t       uid, gid;
-    uint32_t       mtime;
+    const char *path; // full archive path, without "./"
+    const char *name; // last component
+    size_t name_len;
+    uint32_t mode;
+    uint32_t uid, gid;
+    uint32_t mtime;
     const uint8_t *data;
-    size_t         size;
-    size_t         parent, child, sibling;
-    uint32_t       cino, nlink;
-    size_t         canon;
+    size_t size;
+    size_t parent, child, sibling; // indices; 0 = none (0 is root)
+    // the archive's inode and links, for hard links
+    uint32_t archive_ino, nlink;
+    size_t canonical; // the entry every link of it stands for
 };
 
 struct ramfs {
-    struct fs     fs;
+    struct fs fs;
     struct rnode *nodes;
-    size_t        count;
+    size_t count;
 };
 
-static uint32_t hex8(const char *s) {
-    uint32_t v = 0;
+static uint32_t parse_hex8(const char *digits) {
+    uint32_t value = 0;
     for (int i = 0; i < 8; i++) {
-        char c = s[i];
-        v = v * 16 + (uint32_t)(c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10);
+        char digit = digits[i];
+        value =
+            value * 16 +
+            (uint32_t)(digit <= '9' ? digit - '0' : (digit | 0x20) - 'a' + 10);
     }
-    return v;
+    return value;
 }
 
-static int streq(const char *a, const char *b) {
+static bool is_same_string(const char *a, const char *b) {
     while (*a && *a == *b) {
-        a++;
-        b++;
+        a++, b++;
     }
     return *a == *b;
 }
 
-static size_t align4(size_t v) { return (v + 3) & ~(size_t)3; }
+static size_t round_up_to_4(size_t value) { return (value + 3) & ~(size_t)3; }
 
-static const char *strip(const char *path) {
+static const char *skip_dot_slash(const char *path) {
     while (path[0] == '.' && path[1] == '/') {
         path += 2;
     }
     return path;
 }
 
-static size_t scan(const uint8_t *base, size_t size, struct rnode *out) {
-    size_t n = 0, off = 0;
+// How many entries the archive has; nodes, if not null, gets one for each.
+static size_t read_archive(const uint8_t *base, size_t size,
+                           struct rnode *nodes) {
+    size_t count = 0, offset = 0;
 
-    while (off + NEWC_HEADER <= size) {
-        const char *h = (const char *)base + off;
-        if (h[0] != '0' || h[1] != '7' || h[2] != '0' || h[3] != '7' ||
-            h[4] != '0' || h[5] != '1') {
-            printf("ramfs: bad cpio magic at %lu\n", (unsigned long)off);
-            break;
-        }
-        uint32_t mode     = hex8(h + 14);
-        uint32_t uid      = hex8(h + 22);
-        uint32_t gid      = hex8(h + 30);
-        uint32_t mtime    = hex8(h + 46);
-        uint32_t cino     = hex8(h + 6);
-        uint32_t nlink    = hex8(h + 38);
-        uint32_t filesize = hex8(h + 54);
-        uint32_t namesize = hex8(h + 94);
-
-        size_t name_off = off + NEWC_HEADER;
-        size_t data_off = align4(name_off + namesize);
-        if (namesize == 0 || data_off > size || filesize > size - data_off) {
+    while (offset + sizeof(struct newc_header) <= size) {
+        // Check the magic
+        const struct newc_header *header =
+            (const struct newc_header *)(base + offset);
+        if (memcmp(header->magic, "070701", sizeof(header->magic)) != 0) {
+            printf("ramfs: bad cpio magic at %lu\n", offset);
             break;
         }
 
-        const char *name = (const char *)base + name_off;
-        if (streq(name, "TRAILER!!!")) {
+        // Find where the name and the data are
+        uint32_t file_size = parse_hex8(header->file_size);
+        uint32_t name_size = parse_hex8(header->name_size);
+        size_t name_offset = offset + sizeof(*header);
+        size_t data_offset = round_up_to_4(name_offset + name_size);
+        if (name_size == 0 || data_offset > size ||
+            file_size > size - data_offset) {
             break;
         }
-        if (out) {
-            out[n] = (struct rnode){.path  = strip(name),
-                                    .mode  = mode,
-                                    .uid   = uid,
-                                    .gid   = gid,
-                                    .mtime = mtime,
-                                    .data  = base + data_off,
-                                    .size  = filesize,
-                                    .cino  = cino,
-                                    .nlink = nlink,
-                                    .canon = n};
+
+        // Stop at the last one, or keep a node
+        const char *name = (const char *)base + name_offset;
+        if (is_same_string(name, "TRAILER!!!")) {
+            break;
         }
-        n++;
-        off = align4(data_off + filesize);
+        if (nodes) {
+            nodes[count] =
+                (struct rnode){.path = skip_dot_slash(name),
+                               .mode = parse_hex8(header->mode),
+                               .uid = parse_hex8(header->uid),
+                               .gid = parse_hex8(header->gid),
+                               .mtime = parse_hex8(header->mtime),
+                               .data = base + data_offset,
+                               .size = file_size,
+                               .archive_ino = parse_hex8(header->ino),
+                               .nlink = parse_hex8(header->nlink),
+                               .canonical = count};
+        }
+        count++;
+        offset = round_up_to_4(data_offset + file_size);
     }
-    return n;
+    return count;
 }
 
+// Two names of one file: directories, which have an inode each, aside.
+static bool is_hard_link(const struct rnode *a, const struct rnode *b) {
+    return a->archive_ino == b->archive_ino && a->nlink == b->nlink &&
+           !S_ISDIR(a->mode) && !S_ISDIR(b->mode);
+}
+
+// Hard links: newc gives the data to one of them, the last; all become that
+// one.
 static void join_links(struct rnode *nodes, size_t count) {
     for (size_t i = 0; i < count; i++) {
-        struct rnode *n = &nodes[i];
-        if (S_ISDIR(n->mode) || n->nlink < 2 || n->canon != i) {
+        // Take linked files only, once each
+        struct rnode *node = &nodes[i];
+        if (node->nlink < 2 || node->canonical != i) {
             continue;
         }
+
+        // Find the one that has the data
         size_t with_data = i;
         for (size_t j = i + 1; j < count; j++) {
-            if (nodes[j].cino == n->cino && nodes[j].nlink == n->nlink &&
-                !S_ISDIR(nodes[j].mode) && nodes[j].size) {
+            if (is_hard_link(&nodes[j], node) && nodes[j].size) {
                 with_data = j;
             }
         }
+
+        // Point them all at it
         for (size_t j = i; j < count; j++) {
-            if (nodes[j].cino == n->cino && nodes[j].nlink == n->nlink &&
-                !S_ISDIR(nodes[j].mode)) {
-                nodes[j].canon = with_data;
+            if (is_hard_link(&nodes[j], node)) {
+                nodes[j].canonical = with_data;
             }
         }
     }
+}
+
+// The name is what comes after the path's last slash.
+static void set_node_name(struct rnode *node) {
+    node->name = node->path;
+    for (const char *pos = node->path; *pos; pos++) {
+        if (*pos == '/') {
+            node->name = pos + 1;
+        }
+    }
+    node->name_len = 0;
+    while (node->name[node->name_len]) {
+        node->name_len++;
+    }
+}
+
+// The node whose path is node's without "/name": 0, the root, if there is no
+// slash.
+static size_t find_parent(const struct rnode *nodes, size_t count,
+                          const struct rnode *node) {
+    if (node->name == node->path) {
+        return 0;
+    }
+    size_t parent_len = node->name - node->path - 1; // without the slash
+    for (size_t i = 1; i < count; i++) {
+        size_t len = 0;
+        while (len < parent_len && nodes[i].path[len] == node->path[len]) {
+            len++;
+        }
+        if (len == parent_len && nodes[i].path[len] == '\0') {
+            return i;
+        }
+    }
+    return 0;
 }
 
 static void link_tree(struct rnode *nodes, size_t count) {
-    for (size_t i = 0; i < count; i++) {
-        struct rnode *n     = &nodes[i];
-        const char   *slash = nullptr;
-        for (const char *c = n->path; *c; c++) {
-            if (*c == '/') {
-                slash = c;
-            }
-        }
-        n->name     = slash ? slash + 1 : n->path;
-        n->name_len = 0;
-        while (n->name[n->name_len]) {
-            n->name_len++;
-        }
+    for (size_t i = 1; i < count; i++) {
+        struct rnode *node = &nodes[i];
+        set_node_name(node);
+        node->parent = find_parent(nodes, count, node);
 
-        size_t plen = slash ? (size_t)(slash - n->path) : 0;
-        n->parent   = 0;
-        for (size_t j = 1; plen && j < count; j++) {
-            const char *p = nodes[j].path;
-            size_t      k = 0;
-            while (k < plen && p[k] == n->path[k]) {
-                k++;
-            }
-            if (k == plen && p[k] == '\0') {
-                n->parent = j;
-                break;
-            }
-        }
-        n->sibling             = nodes[n->parent].child;
-        nodes[n->parent].child = i;
+        // Put it on the parent's list of children
+        node->sibling = nodes[node->parent].child;
+        nodes[node->parent].child = i;
     }
 }
 
-static struct rnode *node_of(struct vnode *vn) { return vn->priv; }
+static struct rnode *get_node(struct vnode *vnode) { return vnode->priv; }
 
 static int ramfs_lookup(struct vnode *dir, const char *name, size_t len,
                         uint64_t *ino) {
-    struct ramfs *rfs = (struct ramfs *)dir->fs;
+    struct ramfs *ramfs = (struct ramfs *)dir->fs;
     if (len == 2 && name[0] == '.' && name[1] == '.') {
-        *ino = node_of(dir)->parent + 1;
+        *ino = get_node(dir)->parent + 1;
         return 0;
     }
-
-    for (size_t i = node_of(dir)->child; i; i = rfs->nodes[i].sibling) {
-        struct rnode *n = &rfs->nodes[i];
-        if (n->name_len == len && memcmp(n->name, name, len) == 0) {
-            *ino = n->canon + 1;
+    for (size_t i = get_node(dir)->child; i; i = ramfs->nodes[i].sibling) {
+        struct rnode *node = &ramfs->nodes[i];
+        if (node->name_len == len && memcmp(node->name, name, len) == 0) {
+            *ino = node->canonical + 1; // a hard link is its file
             return 0;
         }
     }
     return -ENOENT;
 }
 
-static long ramfs_read(struct vnode *vn, void *buf, size_t n, uint64_t off) {
-    struct rnode *node = node_of(vn);
-    if (off >= node->size) {
+static long ramfs_read(struct vnode *vnode, void *buf, size_t n,
+                       uint64_t offset) {
+    struct rnode *node = get_node(vnode);
+    if (offset >= node->size) {
         return 0;
     }
-    if (n > node->size - off) {
-        n = node->size - off;
+    if (n > node->size - offset) {
+        n = node->size - offset;
     }
-    memcpy(buf, node->data + off, n);
-    return (long)n;
+    memcpy(buf, node->data + offset, n);
+    return n;
 }
 
-static long ramfs_readlink(struct vnode *vn, char *buf, size_t n) {
-    return ramfs_read(vn, buf, n, 0);
+// A symlink's data is its target.
+static long ramfs_readlink(struct vnode *vnode, char *buf, size_t n) {
+    return ramfs_read(vnode, buf, n, 0);
 }
 
 static int ramfs_readdir(struct vnode *dir, uint64_t *pos,
                          struct vfs_dirent *out) {
-    struct ramfs *rfs  = (struct ramfs *)dir->fs;
-    struct rnode *self = node_of(dir);
+    struct ramfs *ramfs = (struct ramfs *)dir->fs;
+    struct rnode *self = get_node(dir);
 
     if (*pos < 2) {
-        size_t idx   = *pos == 0 ? (size_t)(self - rfs->nodes) : self->parent;
-        out->ino     = idx + 1;
-        out->type    = DT_DIR;
+        size_t index = *pos == 0 ? self - ramfs->nodes : self->parent;
+        out->ino = index + 1;
+        out->type = DT_DIR;
         out->name[0] = '.';
         out->name[1] = *pos == 0 ? '\0' : '.';
         out->name[2] = '\0';
@@ -212,80 +250,85 @@ static int ramfs_readdir(struct vnode *dir, uint64_t *pos,
         return 1;
     }
 
-    size_t i = self->child;
-    for (uint64_t k = 2; i && k < *pos; k++) {
-        i = rfs->nodes[i].sibling;
+    size_t child = self->child;
+    for (uint64_t position = 2; child && position < *pos; position++) {
+        child = ramfs->nodes[child].sibling;
     }
-    if (!i) {
+    if (!child) {
         return 0;
     }
-    struct rnode *n = &rfs->nodes[i];
-    out->ino        = n->canon + 1;
-    out->type       = DT_OF(n->mode);
-    memcpy(out->name, n->name, n->name_len);
-    out->name[n->name_len] = '\0';
+    struct rnode *node = &ramfs->nodes[child];
+    out->ino = node->canonical + 1;
+    out->type = DT_OF(node->mode);
+    memcpy(out->name, node->name, node->name_len);
+    out->name[node->name_len] = '\0';
     (*pos)++;
     return 1;
 }
 
-static int ramfs_vget(struct fs *fs, uint64_t ino, struct vnode *vn) {
-    struct ramfs *rfs = (struct ramfs *)fs;
-    if (ino == 0 || ino > rfs->count) {
+static int ramfs_vget(struct fs *fs, uint64_t ino, struct vnode *vnode) {
+    struct ramfs *ramfs = (struct ramfs *)fs;
+    if (ino == 0 || ino > ramfs->count) {
         return -ENOENT;
     }
-    struct rnode *n = &rfs->nodes[ino - 1];
-    vn->mode        = n->mode;
-    vn->uid         = n->uid;
-    vn->gid         = n->gid;
-    vn->nlink       = S_ISDIR(n->mode) ? 2 : n->nlink ? n->nlink : 1;
-    vn->size        = n->size;
-    vn->mtime       = n->mtime;
-    vn->atime       = n->mtime;
-    vn->ctime       = n->mtime;
-    vn->priv        = n;
+    struct rnode *node = &ramfs->nodes[ino - 1];
+    vnode->mode = node->mode;
+    vnode->uid = node->uid;
+    vnode->gid = node->gid;
+    vnode->nlink = S_ISDIR(node->mode) ? 2 : node->nlink ? node->nlink : 1;
+    vnode->size = node->size;
+    vnode->mtime = node->mtime;
+    vnode->atime = node->mtime;
+    vnode->ctime = node->mtime;
+    vnode->priv = node;
     return 0;
 }
 
 static const struct vnode_ops ramfs_vops = {
-    .lookup   = ramfs_lookup,
-    .read     = ramfs_read,
-    .readdir  = ramfs_readdir,
+    .lookup = ramfs_lookup,
+    .read = ramfs_read,
+    .readdir = ramfs_readdir,
     .readlink = ramfs_readlink,
 };
 
 static const struct fs_ops ramfs_ops = {.vget = ramfs_vget};
 
 struct fs *ramfs_create(const void *archive, size_t size) {
-    size_t count = scan(archive, size, nullptr);
+    // Count the entries; make room for that many
+    size_t count = read_archive(archive, size, nullptr);
     if (count == 0) {
         return nullptr;
     }
 
-    struct ramfs *rfs   = kmalloc(sizeof(*rfs));
+    struct ramfs *ramfs = kmalloc(sizeof(*ramfs));
     struct rnode *nodes = kmalloc(count * sizeof(*nodes));
-    if (!rfs || !nodes) {
-        kfree(rfs);
+    if (!ramfs || !nodes) {
+        kfree(ramfs);
         kfree(nodes);
         return nullptr;
     }
-    scan(archive, size, nodes);
 
-    if (!streq(nodes[0].path, ".") || !S_ISDIR(nodes[0].mode)) {
+    // Read them; the first must be the root
+    read_archive(archive, size, nodes);
+    if (!is_same_string(nodes[0].path, ".") || !S_ISDIR(nodes[0].mode)) {
         printf("ramfs: archive does not start with \".\"\n");
-        kfree(rfs);
         kfree(nodes);
+        kfree(ramfs);
         return nullptr;
     }
+
+    // Join hard links, and make a tree
     nodes[0].child = 0;
     join_links(nodes, count);
     link_tree(nodes, count);
 
-    *rfs = (struct ramfs){.fs    = {.ops      = &ramfs_ops,
-                                    .vops     = &ramfs_vops,
-                                    .name     = "ramfs",
-                                    .root_ino = 1},
-                          .nodes = nodes,
-                          .count = count};
-    printf("ramfs: %lu entries\n", (unsigned long)count);
-    return &rfs->fs;
+    // Fill in the filesystem
+    *ramfs = (struct ramfs){.fs = {.ops = &ramfs_ops,
+                                   .vops = &ramfs_vops,
+                                   .name = "ramfs",
+                                   .root_ino = 1},
+                            .nodes = nodes,
+                            .count = count};
+    printf("ramfs: %lu entries\n", count);
+    return &ramfs->fs;
 }

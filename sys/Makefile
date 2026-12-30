@@ -23,7 +23,8 @@ SRCS := kern/main.c kern/cpu.c kern/panic.c kern/spinlock.c kern/thread.c \
 		kern/vfs.c kern/vm.c kern/proc.c kern/exec.c kern/fd.c kern/pipe.c \
 		kern/signal.c kern/tty.c kern/cred.c kern/blk.c kern/vobj.c \
 		kern/mount.c kern/cmdline.c kern/futex.c kern/poll.c kern/lock.c \
-		kern/random.c kern/uaccess.c kern/pty.c kern/ipc.c kern/mqueue.c
+		kern/random.c kern/uaccess.c kern/pty.c kern/ipc.c kern/mqueue.c \
+		kern/host.c
 SRCS += $(ARCH_SRCS)
 SRCS += mm/init.c mm/pmm.c mm/kmalloc.c
 SRCS += dev/console.c dev/acpi.c dev/pci.c dev/virtio.c dev/virtio_blk.c \

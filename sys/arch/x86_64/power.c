@@ -2,181 +2,269 @@
 
 #include <acpi.h>
 #include <cpu.h>
+#include <ktime.h>
+#include <memcmp.h>
 #include <memcpy.h>
 #include <printf.h>
 
 #include "apic.h"
+#include "cpufunc.h"
 #include "io.h"
 #include "irq.h"
 #include "pmap.h"
 
-#define FADT_SMI_CMD     48
-#define FADT_ACPI_ENABLE 52
-#define FADT_PM1A_CNT    64
-#define FADT_PM1B_CNT    68
-#define FADT_FLAGS       112
-#define FADT_RESET_REG   116
-#define FADT_RESET_VALUE 128
-#define FADT_X_DSDT      140
-#define FADT_X_PM1A_CNT  172
-#define FADT_X_PM1B_CNT  184
-#define FADT_DSDT        40
+// Off, or over again: ACPI's sleep state 5 from the FADT and the DSDT's \_S5
+// package, the FADT's reset register, and what PCs have always had besides.
 
-#define RESET_REG_SUP (1U << 10)
-#define SCI_EN        1
-#define SLP_EN        (1U << 13)
-#define GAS_MEMORY    0
-#define GAS_IO        1
+// --- the FADT ----------------------------------------------------------------
 
-static uint32_t get32(const struct sdt *t, unsigned off) {
-    uint32_t v = 0;
-    if (off + 4 <= t->len) {
-        memcpy(&v, (const uint8_t *)t + off, 4);
+// Where its fields are, in bytes from its start.
+#define FADT_DSDT           40
+#define FADT_SMI_COMMAND    48
+#define FADT_ACPI_ENABLE    52
+#define FADT_PM1A_CONTROL   64
+#define FADT_PM1B_CONTROL   68
+#define FADT_FLAGS          112
+#define FADT_RESET_REG      116
+#define FADT_RESET_VALUE    128
+#define FADT_X_DSDT         140
+#define FADT_X_PM1A_CONTROL 172
+#define FADT_X_PM1B_CONTROL 184
+
+#define FLAG_HAS_RESET_REG (1u << 10)
+
+// The first byte of a Generic Address Structure; its address follows at byte 4.
+#define ADDRESS_IN_MEMORY 0
+#define ADDRESS_IN_IO     1
+
+// The number at an offset, or 0 in an old table too short to have it.
+static uint64_t read_field(const struct acpi_table *table, size_t offset,
+                           size_t size) {
+    uint64_t value = 0;
+    if (offset + size <= table->size) {
+        memcpy(&value, (const uint8_t *)table + offset, size);
     }
-    return v;
+    return value;
 }
 
-static uint64_t get64(const struct sdt *t, unsigned off) {
-    uint64_t v = 0;
-    if (off + 8 <= t->len) {
-        memcpy(&v, (const uint8_t *)t + off, 8);
+// A control register's port: from the extended field if that is an I/O address,
+// else the old one.
+static uint16_t get_control_port(const struct acpi_table *fadt,
+                                 size_t extended_offset, size_t offset) {
+    uint64_t address = read_field(fadt, extended_offset + 4, 8);
+    if (read_field(fadt, extended_offset, 1) == ADDRESS_IN_IO && address) {
+        return (uint16_t)address;
     }
-    return v;
+    return (uint16_t)read_field(fadt, offset, 4);
 }
 
-static uint16_t cnt_port(const struct sdt *f, unsigned x_off, unsigned off) {
-    const uint8_t *g = (const uint8_t *)f + x_off;
-    if (x_off + 12 <= f->len && g[0] == GAS_IO && get64(f, x_off + 4)) {
-        return (uint16_t)get64(f, x_off + 4);
+// --- \_S5 in the DSDT --------------------------------------------------------
+
+// The AML codes that are looked for, or read.
+#define AML_ONE         0x01
+#define AML_NAME        0x08
+#define AML_BYTE_PREFIX 0x0a
+#define AML_PACKAGE     0x12
+
+// What to write into each control register to sleep in S5, that is, to be off.
+struct sleep_types {
+    uint8_t pm1a, pm1b;
+};
+
+// An integer as \_S5 has them: ZeroOp, OneOp, or a byte after BytePrefix. *pos
+// goes past it.
+static uint8_t read_aml_integer(const uint8_t **pos) {
+    uint8_t code = *(*pos)++;
+    if (code == AML_BYTE_PREFIX) {
+        return *(*pos)++;
     }
-    return (uint16_t)get32(f, off);
+    return code == AML_ONE ? 1 : 0;
 }
 
-static const uint8_t *aml_byte(const uint8_t *p, uint8_t *v) {
-    if (*p == 0x0a) {
-        *v = p[1];
-        return p + 2;
-    }
-    *v = *p == 0x01 ? 1 : 0;
-    return p + 1;
+// Whether the _S5_ at name is given its value there, and not only used.
+static bool is_s5_definition(const uint8_t *name) {
+    bool is_named =
+        name[-1] == AML_NAME || (name[-1] == '\\' && name[-2] == AML_NAME);
+    return is_named && name[4] == AML_PACKAGE;
 }
 
-static int s5_values(const struct sdt *dsdt, uint8_t *a, uint8_t *b) {
-    const uint8_t *p = (const uint8_t *)dsdt + sizeof(*dsdt);
-    const uint8_t *end = (const uint8_t *)dsdt + dsdt->len;
-    for (; p + 8 < end; p++) {
-        if (p[0] != '_' || p[1] != 'S' || p[2] != '5' || p[3] != '_') {
+// The first two elements of the package that is _S5_'s value; false if the DSDT
+// has none.
+static bool find_s5_types(const struct acpi_table *dsdt,
+                          struct sleep_types *types) {
+    const uint8_t *start = (const uint8_t *)(dsdt + 1);
+    const uint8_t *end = (const uint8_t *)dsdt + dsdt->size;
+    for (const uint8_t *name = start; name + 8 < end; name++) {
+        if (memcmp(name, "_S5_", 4) != 0 || !is_s5_definition(name)) {
             continue;
         }
-        if (!(p[-1] == 0x08 || (p[-1] == '\\' && p[-2] == 0x08)) ||
-            p[4] != 0x12) {
-            continue;
-        }
-        const uint8_t *q = p + 5;
-        q += 1 + (*q >> 6);
-        q++;
-        q = aml_byte(q, a);
-        aml_byte(q, b);
-        return 0;
+        const uint8_t *pos = name + 5;
+        pos += 1 + (*pos >> 6); // the package's length, in 1 to 4 bytes
+        pos++;                  // and how many elements it has
+        types->pm1a = read_aml_integer(&pos);
+        types->pm1b = read_aml_integer(&pos);
+        return true;
     }
-    return -1;
+    return false;
 }
 
-static void others_stop() {}
+// --- power off by ACPI -------------------------------------------------------
 
-[[noreturn]] static void stop() {
-    for (;;) {
-        __asm__ __volatile__("cli\n\thlt");
+// The bits of a PM1 control register.
+#define CONTROL_ACPI_ON     1
+#define CONTROL_SLEEP_SHIFT 10 // the sleep type: 3 bits
+#define CONTROL_SLEEP       (1u << 13)
+
+#define ACPI_ON_TRIES 3000000
+
+// Out of the BIOS's legacy mode, so that the control register is ours.
+static void turn_acpi_on(const struct acpi_table *fadt, uint16_t control_port) {
+    uint16_t command_port = (uint16_t)read_field(fadt, FADT_SMI_COMMAND, 4);
+    uint8_t enable = (uint8_t)read_field(fadt, FADT_ACPI_ENABLE, 1);
+    if ((inw(control_port) & CONTROL_ACPI_ON) || !command_port || !enable) {
+        return;
+    }
+    outb(command_port, enable);
+    for (int i = 0; i < ACPI_ON_TRIES && !(inw(control_port) & CONTROL_ACPI_ON);
+         i++) {
+        cpu_relax();
     }
 }
 
-void machdep_stop_handler() { stop(); }
+static void write_sleep_type(uint16_t control_port, uint8_t type) {
+    unsigned others = inw(control_port) & ~(7u << CONTROL_SLEEP_SHIFT);
+    outw(control_port,
+         others | (unsigned)(type & 7) << CONTROL_SLEEP_SHIFT | CONTROL_SLEEP);
+}
 
-void machdep_stop_others() { others_stop(); }
+static void try_acpi_poweroff() {
+    // Find the tables
+    const struct acpi_table *fadt = acpi_find_table("FACP");
+    if (!fadt) {
+        return;
+    }
+    uint64_t dsdt_paddr = read_field(fadt, FADT_X_DSDT, 8);
+    if (!dsdt_paddr) {
+        dsdt_paddr = read_field(fadt, FADT_DSDT, 4);
+    }
+    if (!dsdt_paddr) {
+        return;
+    }
+
+    // Learn what to write, and where
+    struct sleep_types types;
+    uint16_t pm1a_port =
+        get_control_port(fadt, FADT_X_PM1A_CONTROL, FADT_PM1A_CONTROL);
+    uint16_t pm1b_port =
+        get_control_port(fadt, FADT_X_PM1B_CONTROL, FADT_PM1B_CONTROL);
+    if (!pm1a_port || !find_s5_types(phys_to_virt(dsdt_paddr), &types)) {
+        return;
+    }
+
+    // Go into S5
+    turn_acpi_on(fadt, pm1a_port);
+    write_sleep_type(pm1a_port, types.pm1a);
+    if (pm1b_port) {
+        write_sleep_type(pm1b_port, types.pm1b);
+    }
+}
+
+// --- stop --------------------------------------------------------------------
+
+[[noreturn]] void machdep_stop_cpu() {
+    while (1) {
+        cpu_halt();
+    }
+}
+
+void machdep_stop_others() {} // there is only this one so far
+
+// From here on, only this CPU runs, and nothing interrupts it.
+static void become_alone() {
+    (void)irq_save();
+    machdep_stop_others();
+}
 
 [[noreturn]] void machdep_halt() {
-    (void)irq_save();
-    others_stop();
+    become_alone();
     printf("halt: system halted\n");
-    stop();
+    machdep_stop_cpu();
 }
 
 [[noreturn]] void machdep_poweroff() {
-    (void)irq_save();
-    others_stop();
+    become_alone();
+    try_acpi_poweroff();
 
-    // Try ACPI
-    const struct sdt *f = acpi_table("FACP");
-    if (f) {
-        uint64_t dsdt_pa =
-            get64(f, FADT_X_DSDT) ? get64(f, FADT_X_DSDT) : get32(f, FADT_DSDT);
-        const struct sdt *dsdt = dsdt_pa ? phys_to_virt(dsdt_pa) : nullptr;
-        uint8_t a = 0, b = 0;
-        uint16_t pm1a = cnt_port(f, FADT_X_PM1A_CNT, FADT_PM1A_CNT);
-        uint16_t pm1b = cnt_port(f, FADT_X_PM1B_CNT, FADT_PM1B_CNT);
-        if (dsdt && pm1a && s5_values(dsdt, &a, &b) == 0) {
-            uint32_t smi = get32(f, FADT_SMI_CMD);
-            uint8_t en = ((const uint8_t *)f)[FADT_ACPI_ENABLE];
-            if (!(inw(pm1a) & SCI_EN) && smi && en) {
-                outb((uint16_t)smi, en);
-                for (int i = 0; i < 3000000 && !(inw(pm1a) & SCI_EN); i++) {
-                    __asm__ __volatile__("pause");
-                }
-            }
-            outw(pm1a, (uint16_t)((inw(pm1a) & ~(7U << 10)) |
-                                  (uint32_t)(a & 7) << 10 | SLP_EN));
-            if (pm1b) {
-                outw(pm1b, (uint16_t)((inw(pm1b) & ~(7U << 10)) |
-                                      (uint32_t)(a & 7) << 10 | SLP_EN));
-            }
-        }
+    // Without ACPI: try QEMU's and Bochs's ports
+    outw(0x604, 0x2000);  // QEMU's q35 and newer i440fx, without ACPI
+    outw(0xb004, 0x2000); // and older ones, and Bochs
+
+    // Give it a second: we run on until it takes effect
+    uint64_t deadline = time_get_mono() + NSEC;
+    while (time_get_mono() < deadline) {
+        cpu_relax();
     }
 
-    // Try QEMU's port
-    outw(0x604, 0x2000);
-
-    // Try Bochs's port
-    outw(0xb004, 0x2000);
-
+    // It did not go off: say so
     printf("poweroff: could not power off, halting...\n");
-    stop();
+    machdep_stop_cpu();
 }
 
-[[noreturn]] void machdep_reset() {
-    (void)irq_save();
-    others_stop();
+// --- reset -------------------------------------------------------------------
 
-    // Try ACPI
-    const struct sdt *f = acpi_table("FACP");
-    if (f && f->len >= FADT_RESET_VALUE + 1 &&
-        (get32(f, FADT_FLAGS) & RESET_REG_SUP)) {
-        const uint8_t *g = (const uint8_t *)f + FADT_RESET_REG;
-        uint64_t at = get64(f, FADT_RESET_REG + 4);
-        uint8_t val = ((const uint8_t *)f)[FADT_RESET_VALUE];
-        if (g[0] == GAS_IO && at) {
-            outb((uint16_t)at, val);
-        } else if (g[0] == GAS_MEMORY && at) {
-            volatile uint8_t *r = kmap_mmio(at, 1);
-            if (r) {
-                *r = val;
-            }
+#define PCI_RESET_PORT 0xcf9
+// the keyboard controller's commands, and its status when read
+#define KEYBOARD_PORT  0x64
+#define KEYBOARD_BUSY  0x02
+#define KEYBOARD_RESET 0xfe // the line from it to the CPU's reset
+#define KEYBOARD_TRIES 100000
+
+static void try_acpi_reset() {
+    const struct acpi_table *fadt = acpi_find_table("FACP");
+    if (!fadt || fadt->size <= FADT_RESET_VALUE ||
+        !(read_field(fadt, FADT_FLAGS, 4) & FLAG_HAS_RESET_REG)) {
+        return;
+    }
+    uint64_t space = read_field(fadt, FADT_RESET_REG, 1);
+    uint64_t address = read_field(fadt, FADT_RESET_REG + 4, 8);
+    uint8_t value = (uint8_t)read_field(fadt, FADT_RESET_VALUE, 1);
+    if (!address) {
+        return;
+    }
+    if (space == ADDRESS_IN_IO) {
+        outb((uint16_t)address, value);
+    } else if (space == ADDRESS_IN_MEMORY) {
+        volatile uint8_t *reg = kmap_mmio(address, 1);
+        if (reg) {
+            *reg = value;
         }
     }
+}
 
-    // Try PCI
-    outb(0xcf9, 0x02);
-    outb(0xcf9, 0x06);
-
-    // Try keyboard controller
-    for (int i = 0; i < 100000 && (inb(0x64) & 0x02); i++) {
+static void try_keyboard_reset() {
+    for (int i = 0; i < KEYBOARD_TRIES && (inb(KEYBOARD_PORT) & KEYBOARD_BUSY);
+         i++) {
     }
-    outb(0x64, 0xfe);
+    outb(KEYBOARD_PORT, KEYBOARD_RESET);
+}
 
-    // Last: triple fault
+// An exception with no IDT to handle it: the CPU gives up, and starts over.
+static void cause_triple_fault() {
     struct {
         uint16_t limit;
         uint64_t base;
-    } __attribute__((packed)) none = {0, 0};
-    __asm__ __volatile__("lidt %0\n\tint3" : : "m"(none));
-    stop();
+    } __attribute__((packed)) empty_idt = {0, 0};
+    __asm__ __volatile__("lidt %0\n\tint3" : : "m"(empty_idt));
+}
+
+[[noreturn]] void machdep_reset() {
+    become_alone();
+
+    // One after another, until one works
+    try_acpi_reset();
+    outb(PCI_RESET_PORT, 0x02); // the kind: a hard reset
+    outb(PCI_RESET_PORT, 0x06); // and go
+    try_keyboard_reset();
+    cause_triple_fault();
+    machdep_stop_cpu();
 }

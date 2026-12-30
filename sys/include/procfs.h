@@ -1,3 +1,3 @@
 #pragma once
 
-struct fs *procfs_create();
+struct fs *procfs_create(); // /proc

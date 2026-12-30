@@ -2,11 +2,14 @@
 
 #include <stdint.h>
 
+// What the machine-dependent code does for the rest of the kernel.
 void machdep_init();
-void machdep_init_late();
+void machdep_init_late(); // what needs memory management: interrupts, the timer
 
-uint64_t machdep_ticks();
+uint64_t machdep_get_ticks(); // timer interrupts so far, TICK_HZ a second
 
-// bits: entropy in each word
-const char *machdep_hwrng_probe(int *bits);
-bool machdep_hwrng(uint64_t *v);
+// The CPU's own random numbers, if it has them: what the source is called, and
+// how many bits of entropy a word of it is worth; and a word, false if none
+// came.
+const char *machdep_find_random_source(int *bits_per_word);
+bool machdep_read_random(uint64_t *word);

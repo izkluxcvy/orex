@@ -7,6 +7,7 @@ struct blkdev;
 
 struct fs *devfs_create();
 
-int devfs_open(struct vnode *vn, int flags, struct file **out);
+int devfs_open(struct vnode *vnode, int flags, struct file **out);
 
-struct blkdev *devfs_blkdev(struct vnode *vn);
+// a disk's node's disk, or null
+struct blkdev *devfs_get_blkdev(struct vnode *vnode);

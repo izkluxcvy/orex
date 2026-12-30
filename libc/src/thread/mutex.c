@@ -125,7 +125,7 @@ int pthread_mutex_destroy(pthread_mutex_t *m) { return m->__lock ? EBUSY : 0; }
 #define MUTEX(e)                                                               \
     ((pthread_mutex_t *)((char *)(e) - offsetof(pthread_mutex_t, __next)))
 
-void __pthread_robust_init(struct pthread *self) {
+void __pthread_init_robust(struct pthread *self) {
     self->robust.list = &self->robust.list;
     self->robust.offset = (long)offsetof(pthread_mutex_t, __lock) -
                           (long)offsetof(pthread_mutex_t, __next);

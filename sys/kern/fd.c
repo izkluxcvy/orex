@@ -15,90 +15,95 @@
 static_assert(O_CLOEXEC == 02000000 && O_CLOFORK == 040000000,
               "open_to_fd_flags has these bits");
 
+// With sched_lock held nothing can close it under us, so no reference.
 struct file *fd_peek(long fd) {
     return fd < 0 || fd >= PROC_FD_MAX ? nullptr : curproc()->fds[fd];
 }
 
+// Another thread may close fd while this one uses the file, so the syscall
+// holds a reference until it returns.
 struct file *fd_get(long fd) {
     struct thread *thread = curthread;
     struct proc *proc = curproc();
-    if (fd < 0 || fd >= PROC_FD_MAX || thread->nborrowed == THREAD_BORROW_MAX) {
+    if (fd < 0 || fd >= PROC_FD_MAX ||
+        thread->borrowed_count == MAX_BORROWED_FILES) {
         return nullptr;
     }
     uint64_t flags = spin_lock_irqsave(&proc->files_lock);
     struct file *file = proc->fds[fd];
     if (file) {
         file_ref(file);
-        thread->borrowed[thread->nborrowed++] = file;
+        thread->borrowed[thread->borrowed_count++] = file;
     }
     spin_unlock_irqrestore(&proc->files_lock, flags);
     return file;
 }
 
 void fd_return_borrowed() {
-    struct thread *t = curthread;
-    while (t->nborrowed) {
-        file_unref(t->borrowed[--t->nborrowed]);
+    struct thread *thread = curthread;
+    while (thread->borrowed_count) {
+        file_unref(thread->borrowed[--thread->borrowed_count]);
     }
 }
 
 struct file *fd_get_io(long fd) {
-    struct file *f = fd_get(fd);
-    return f && !(f->flags & O_PATH) ? f : nullptr;
+    struct file *file = fd_get(fd);
+    return file && !(file->flags & O_PATH) ? file : nullptr;
 }
 
-int fd_install(struct file *f, long min, int fdflags) {
-    struct proc *p = curproc();
-    long max = (long)p->rlim[RLIMIT_NOFILE].cur;
-    uint64_t flags = spin_lock_irqsave(&p->files_lock);
-    for (long fd = min; fd < max && fd < PROC_FD_MAX; fd++) {
-        if (!p->fds[fd]) {
-            p->fds[fd] = f;
-            p->fd_flags[fd] = (uint8_t)fdflags;
-            spin_unlock_irqrestore(&p->files_lock, flags);
-            return (int)fd;
+int fd_install(struct file *file, long min_fd, int fd_flags) {
+    struct proc *proc = curproc();
+    long limit = proc->limits[RLIMIT_NOFILE].cur;
+    uint64_t flags = spin_lock_irqsave(&proc->files_lock);
+    for (long fd = min_fd; fd < limit && fd < PROC_FD_MAX; fd++) {
+        if (!proc->fds[fd]) {
+            proc->fds[fd] = file;
+            proc->fd_flags[fd] = fd_flags;
+            spin_unlock_irqrestore(&proc->files_lock, flags);
+            return fd;
         }
     }
-    spin_unlock_irqrestore(&p->files_lock, flags);
+    spin_unlock_irqrestore(&proc->files_lock, flags);
     return -EMFILE;
 }
 
-static struct file *fd_take(struct proc *p, long fd) {
-    uint64_t flags = spin_lock_irqsave(&p->files_lock);
-    struct file *f = p->fds[fd];
-    p->fds[fd] = nullptr;
-    p->fd_flags[fd] = 0;
-    spin_unlock_irqrestore(&p->files_lock, flags);
-    return f;
+// What was at fd, taken out of the table; null if nothing.
+static struct file *fd_take(struct proc *proc, int fd) {
+    uint64_t flags = spin_lock_irqsave(&proc->files_lock);
+    struct file *file = proc->fds[fd];
+    proc->fds[fd] = nullptr;
+    proc->fd_flags[fd] = 0;
+    spin_unlock_irqrestore(&proc->files_lock, flags);
+    return file;
 }
 
-static void drop(struct proc *p, struct file *f) {
-    if (f->vnode && f->vnode->locks) {
-        lock_release(p, f->vnode);
+static void drop_file(struct proc *proc, struct file *file) {
+    if (file->vnode && file->vnode->locks) {
+        lock_release_process(proc, file->vnode);
     }
-    file_unref(f);
+    file_unref(file);
 }
 
-static int fd_release(struct proc *p, int fd) {
-    struct file *f = fd_take(p, fd);
-    if (f) {
-        drop(p, f);
+static int fd_release(struct proc *proc, int fd) {
+    struct file *file = fd_take(proc, fd);
+    if (file) {
+        drop_file(proc, file);
     }
-    return f ? 0 : -EBADF;
+    return file ? 0 : -EBADF;
 }
 
-void fd_close_all(struct proc *p) {
+void fd_close_all(struct proc *proc) {
     for (int fd = 0; fd < PROC_FD_MAX; fd++) {
-        if (p->fds[fd]) {
-            fd_release(p, fd);
+        if (proc->fds[fd]) {
+            fd_release(proc, fd);
         }
     }
 }
 
-void fd_close_on_exec(struct proc *p) {
+void fd_close_on_exec(struct proc *proc) {
     for (int fd = 0; fd < PROC_FD_MAX; fd++) {
-        if (p->fds[fd] && (p->fd_flags[fd] & FD_CLOEXEC)) {
-            fd_release(p, fd);
+        if (proc->fds[fd] && (proc->fd_flags[fd] & FD_CLOEXEC)) {
+            fd_release(proc, fd);
         }
     }
 }
@@ -114,30 +119,30 @@ void fd_fork(struct proc *child, struct proc *parent) {
     spin_unlock_irqrestore(&parent->files_lock, flags);
 }
 
-long sys_read(long fd, void *buf, long n) {
-    struct file *f = fd_get_io(fd);
-    if (!f || (f->flags & O_ACCMODE) == O_WRONLY) {
+long sys_read(long fd, void *buf, long size) {
+    struct file *file = fd_get_io(fd);
+    if (!file || (file->flags & O_ACCMODE) == O_WRONLY) {
         return -EBADF;
     }
-    if (n < 0 || uaccess_prepare(buf, (size_t)n, 1) != 0) {
+    if (size < 0 || uaccess_fault_in(buf, size, true) != 0) {
         return -EFAULT;
     }
-    return f->ops->read(f, buf, (size_t)n);
+    return file->ops->read(file, buf, size);
 }
 
-long sys_write(long fd, const void *buf, long n) {
-    struct file *f = fd_get_io(fd);
-    if (!f || (f->flags & O_ACCMODE) == O_RDONLY || !f->ops->write) {
+long sys_write(long fd, const void *buf, long size) {
+    struct file *file = fd_get_io(fd);
+    if (!file || (file->flags & O_ACCMODE) == O_RDONLY || !file->ops->write) {
         return -EBADF;
     }
-    if (n < 0 || uaccess_prepare(buf, (size_t)n, 0) != 0) {
+    if (size < 0 || uaccess_fault_in(buf, size, false) != 0) {
         return -EFAULT;
     }
-    long ret = f->ops->write(f, buf, (size_t)n);
-    if (ret == -EPIPE) {
+    long written = file->ops->write(file, buf, size);
+    if (written == -EPIPE) {
         signal_send(curproc(), SIGPIPE);
     }
-    return ret;
+    return written;
 }
 
 #define IOV_MAX     1024
@@ -164,7 +169,7 @@ static long check_iovec(const struct iovec *user_iov, long count, bool write,
         if (part.len > (size_t)INT64_MAX - *total) {
             return -EINVAL;
         }
-        if (uaccess_prepare(part.base, part.len, !write) != 0) {
+        if (uaccess_fault_in(part.base, part.len, !write) != 0) {
             return -EFAULT;
         }
         *total += part.len;
@@ -301,173 +306,213 @@ long sys_writev(long fd, const void *user_iov, long count) {
     return written;
 }
 
-static struct vnode *positional(struct file *f, long off, long *err) {
-    struct vnode *vn = f->vnode;
-    if (vn && S_ISDIR(vn->mode)) {
+// Regular files only; the file offset is left alone.
+static struct vnode *get_seekable_vnode(struct file *file, long offset,
+                                        long *err) {
+    struct vnode *vnode = file->vnode;
+    if (vnode && S_ISDIR(vnode->mode)) {
         *err = -EISDIR;
-    } else if (!vn || !S_ISREG(vn->mode)) {
-        *err = -ESPIPE;
-    } else if (off < 0) {
+    } else if (!vnode || !S_ISREG(vnode->mode)) {
+        *err = -ESPIPE; // pipes, terminals and other devices
+    } else if (offset < 0) {
         *err = -EINVAL;
     } else {
-        return vn;
+        return vnode;
     }
     return nullptr;
 }
 
-static long block_at(struct file *f, void *buf, long n, long off, int write) {
-    if (off < 0 || n < 0) {
+// A disk's node: its file's own read or write, through a copy of the file with
+// that offset.
+static long transfer_block_at(struct file *file, void *buf, long size,
+                              long offset, bool write) {
+    if (offset < 0 || size < 0) {
         return -EINVAL;
     }
-    long saved = f->offset;
-    f->offset = off;
-    long r = write ? f->ops->write(f, buf, (size_t)n)
-                   : f->ops->read(f, buf, (size_t)n);
-    f->offset = saved;
-    return r;
+    // file's own offset is left alone, whoever else uses it now
+    struct file copy = *file;
+    copy.offset = offset;
+    return write ? copy.ops->write(&copy, buf, size)
+                 : copy.ops->read(&copy, buf, size);
 }
 
-static int is_block(struct file *f) {
-    return f->vnode && S_ISBLK(f->vnode->mode) && f->ops->size;
+static bool is_block_device(struct file *file) {
+    return file->vnode && S_ISBLK(file->vnode->mode) && file->ops->size;
 }
 
-long sys_pread64(long fd, void *buf, long n, long off) {
-    struct file *f = fd_get_io(fd);
+long sys_pread64(long fd, void *buf, long size, long offset) {
+    // Get a file we may read
+    struct file *file = fd_get_io(fd);
     long err;
-    if (!f || (f->flags & O_ACCMODE) == O_WRONLY) {
+    if (!file || (file->flags & O_ACCMODE) == O_WRONLY) {
         return -EBADF;
     }
-    if (is_block(f)) {
-        return block_at(f, buf, n, off, 0);
+    if (is_block_device(file)) {
+        return transfer_block_at(file, buf, size, offset, false);
     }
-    struct vnode *vn = positional(f, off, &err);
-    if (!vn) {
+
+    // Read there; leave the file's own offset alone
+    struct vnode *vnode = get_seekable_vnode(file, offset, &err);
+    if (!vnode) {
         return err;
     }
-    if (n < 0 || uaccess_prepare(buf, (size_t)n, 1) != 0) {
+    if (size < 0 || uaccess_fault_in(buf, size, true) != 0) {
         return -EFAULT;
     }
-    long got = vnode_read_user(vn, buf, (size_t)n, (uint64_t)off);
+    long got = vnode_read_user(vnode, buf, size, offset);
     if (got > 0) {
-        vfs_accessed(vn);
+        vfs_touch_atime(vnode);
     }
     return got;
 }
 
-long sys_pwrite64(long fd, const void *buf, long n, long off) {
-    struct file *f = fd_get_io(fd);
+long sys_pwrite64(long fd, const void *buf, long size, long offset) {
+    // Get a file we may write
+    struct file *file = fd_get_io(fd);
     long err;
-    if (!f || (f->flags & O_ACCMODE) == O_RDONLY) {
+    if (!file || (file->flags & O_ACCMODE) == O_RDONLY) {
         return -EBADF;
     }
-    if (is_block(f)) {
-        return block_at(f, (void *)buf, n, off, 1);
+    if (is_block_device(file)) {
+        return transfer_block_at(file, (void *)buf, size, offset, true);
     }
-    struct vnode *vn = positional(f, off, &err);
-    if (!vn) {
+
+    // Write there; leave the file's own offset alone
+    struct vnode *vnode = get_seekable_vnode(file, offset, &err);
+    if (!vnode) {
         return err;
     }
-    if (n < 0 || uaccess_prepare(buf, (size_t)n, 0) != 0) {
+    if (size < 0 || uaccess_fault_in(buf, size, false) != 0) {
         return -EFAULT;
     }
-    return vnode_write_user(vn, buf, (size_t)n, (uint64_t)off);
+    // POSIX: the offset holds even with O_APPEND, unlike Linux.
+    return vnode_write_user(vnode, buf, size, offset);
 }
 
 long sys_lseek(long fd, long offset, long whence) {
-    struct file *f = fd_get_io(fd);
-    return f ? vfs_lseek(f, offset, (int)whence) : -EBADF;
+    struct file *file = fd_get_io(fd);
+    return file ? vfs_lseek(file, offset, whence) : -EBADF;
 }
 
 #define FIONCLEX 0x5450
 #define FIOCLEX  0x5451
 #define FIONBIO  0x5421
 
-long sys_ioctl(long fd, long req, void *arg) {
-    struct file *f = fd_get_io(fd);
-    if (!f) {
+long sys_ioctl(long fd, long request, void *arg) {
+    struct file *file = fd_get_io(fd);
+    if (!file) {
         return -EBADF;
     }
-    if (req == FIOCLEX || req == FIONCLEX) {
-        curproc()->fd_flags[fd] =
-            (uint8_t)(req == FIOCLEX ? curproc()->fd_flags[fd] | FD_CLOEXEC
-                                     : curproc()->fd_flags[fd] & ~FD_CLOEXEC);
+    // Those for any file: F_SETFD's and F_SETFL's, as ioctls.
+    if (request == FIOCLEX || request == FIONCLEX) {
+        curproc()->fd_flags[fd] = request == FIOCLEX
+                                      ? curproc()->fd_flags[fd] | FD_CLOEXEC
+                                      : curproc()->fd_flags[fd] & ~FD_CLOEXEC;
         return 0;
     }
-    if (req == FIONBIO) {
-        int on;
-        if (copy_from_user(&on, arg, sizeof(on))) {
+    if (request == FIONBIO) {
+        int is_on;
+        if (copy_from_user(&is_on, arg, sizeof is_on)) {
             return -EFAULT;
         }
-        f->flags = on ? f->flags | O_NONBLOCK : f->flags & ~O_NONBLOCK;
+        file->flags =
+            is_on ? file->flags | O_NONBLOCK : file->flags & ~O_NONBLOCK;
         return 0;
     }
-    return f->ops->ioctl ? f->ops->ioctl(f, (unsigned long)req, arg) : -ENOTTY;
+
+    // Else call the file's own
+    return file->ops->ioctl ? file->ops->ioctl(file, request, arg) : -ENOTTY;
 }
 
 long sys_fsync(long fd) {
-    struct file *f = fd_get_io(fd);
-    if (!f) {
+    struct file *file = fd_get_io(fd);
+    if (!file) {
         return -EBADF;
     }
-    return f->vnode ? vfs_fsync(f->vnode) : -EINVAL;
+    return file->vnode ? vfs_fsync(file->vnode) : -EINVAL;
 }
 
 long sys_close(long fd) {
     if (fd < 0 || fd >= PROC_FD_MAX) {
         return -EBADF;
     }
-    return fd_release(curproc(), (int)fd);
+    return fd_release(curproc(), fd);
+}
+
+// Another descriptor for the file, at or above min_fd.
+static long dup_from(struct file *file, long min_fd, int fd_flags) {
+    int new_fd = fd_install(file_ref(file), min_fd, fd_flags);
+    if (new_fd < 0) {
+        file_unref(file);
+    }
+    return new_fd;
 }
 
 long sys_dup(long fd) {
-    struct file *f = fd_get(fd);
-    if (!f) {
-        return -EBADF;
-    }
-    int nfd = fd_install(file_ref(f), 0, 0);
-    if (nfd < 0) {
-        file_unref(f);
-    }
-    return nfd;
+    struct file *file = fd_get(fd);
+    return file ? dup_from(file, 0, 0) : -EBADF;
 }
 
-long sys_dup3(long fd, long nfd, long flags, int allow_same) {
-    struct file *f = fd_get(fd);
-    if (!f || nfd < 0 || nfd >= PROC_FD_MAX ||
-        (uint64_t)nfd >= curproc()->rlim[RLIMIT_NOFILE].cur) {
+// dup2 allows fd == new_fd and dup3 does not; both close new_fd first.
+long sys_dup3(long fd, long new_fd, long flags, bool allow_same) {
+    struct file *file = fd_get(fd);
+    if (!file || new_fd < 0 || new_fd >= PROC_FD_MAX ||
+        (uint64_t)new_fd >= curproc()->limits[RLIMIT_NOFILE].cur) {
         return -EBADF;
     }
-    if (fd == nfd) {
-        return allow_same ? nfd : -EINVAL;
+    if (fd == new_fd) {
+        return allow_same ? new_fd : -EINVAL;
     }
     if (flags & ~(long)(O_CLOEXEC | O_CLOFORK)) {
         return -EINVAL;
     }
-    struct proc *p = curproc();
-    file_ref(f);
-    uint64_t lf = spin_lock_irqsave(&p->files_lock);
-    struct file *old = p->fds[nfd];
-    p->fds[nfd] = f;
-    p->fd_flags[nfd] = (uint8_t)open_to_fd_flags(flags);
-    spin_unlock_irqrestore(&p->files_lock, lf);
+
+    // A reference for the table to keep
+    struct proc *proc = curproc();
+    file_ref(file);
+
+    // Put it in new_fd; close what was there
+    uint64_t lock_flags = spin_lock_irqsave(&proc->files_lock);
+    struct file *old = proc->fds[new_fd];
+    proc->fds[new_fd] = file; // atomically, as POSIX asks of dup2
+    proc->fd_flags[new_fd] = open_to_fd_flags(flags);
+    spin_unlock_irqrestore(&proc->files_lock, lock_flags);
     if (old) {
-        drop(p, old);
+        drop_file(proc, old);
     }
-    return nfd;
+    return new_fd;
 }
 
-long sys_flock(long fd, long op) {
-    struct file *f = fd_get(fd);
-    if (!f || (f->flags & O_PATH)) {
+// BSD's flock, which Linux has too: not fcntl's, as it does not ask how the
+// file was opened.
+long sys_flock(long fd, long operation) {
+    struct file *file = fd_get(fd);
+    if (!file || (file->flags & O_PATH)) {
         return -EBADF;
     }
-    return lock_flock(f, (int)op);
+    return lock_run_flock(file, operation);
+}
+
+// fcntl's locks. Another thread may have closed fd meanwhile: its close missed
+// this lock, which would then stay for good.
+static long lock_fd(struct proc *proc, long fd, struct file *file, long cmd,
+                    struct flock *user_lock) {
+    long error = lock_run_fcntl(file, cmd, user_lock);
+    if (!error) {
+        uint64_t flags = spin_lock_irqsave(&proc->files_lock);
+        bool is_closed = proc->fds[fd] != file;
+        spin_unlock_irqrestore(&proc->files_lock, flags);
+        if (is_closed) {
+            lock_release_process(proc, file->vnode);
+        }
+    }
+    return error;
 }
 
 long sys_fcntl(long fd, long cmd, long arg) {
-    struct proc *p = curproc();
-    struct file *f = fd_get(fd);
-    if (!f) {
+    struct proc *proc = curproc();
+    struct file *file = fd_get(fd);
+    if (!file) {
         return -EBADF;
     }
     switch (cmd) {
@@ -475,30 +520,26 @@ long sys_fcntl(long fd, long cmd, long arg) {
     case F_DUPFD_CLOEXEC:
     case F_DUPFD_CLOFORK: {
         if (arg < 0 || arg >= PROC_FD_MAX ||
-            (uint64_t)arg >= p->rlim[RLIMIT_NOFILE].cur) {
+            (uint64_t)arg >= proc->limits[RLIMIT_NOFILE].cur) {
             return -EINVAL;
         }
-        int nfd = fd_install(file_ref(f), arg,
-                             cmd == F_DUPFD_CLOEXEC   ? FD_CLOEXEC
-                             : cmd == F_DUPFD_CLOFORK ? FD_CLOFORK
-                                                      : 0);
-        if (nfd < 0) {
-            file_unref(f);
-        }
-        return nfd;
+        int fd_flags = cmd == F_DUPFD_CLOEXEC   ? FD_CLOEXEC
+                       : cmd == F_DUPFD_CLOFORK ? FD_CLOFORK
+                                                : 0;
+        return dup_from(file, arg, fd_flags);
     }
     case F_GETFD:
-        return p->fd_flags[fd];
+        return proc->fd_flags[fd];
     case F_SETFD:
-        p->fd_flags[fd] = (uint8_t)(arg & (FD_CLOEXEC | FD_CLOFORK));
+        proc->fd_flags[fd] = arg & (FD_CLOEXEC | FD_CLOFORK);
         return 0;
     case F_GETFL:
-        return f->flags;
+        return file->flags;
     case F_SETFL:
-        if (f->flags & O_PATH) {
+        if (file->flags & O_PATH) {
             return -EBADF;
         }
-        f->flags = (f->flags & ~O_SETTABLE) | ((int)arg & O_SETTABLE);
+        file->flags = (file->flags & ~O_SETTABLE) | ((int)arg & O_SETTABLE);
         return 0;
     case F_GETLK:
     case F_SETLK:
@@ -506,16 +547,17 @@ long sys_fcntl(long fd, long cmd, long arg) {
     case F_OFD_GETLK:
     case F_OFD_SETLK:
     case F_OFD_SETLKW:
-        if (f->flags & O_PATH) {
+        if (file->flags & O_PATH) {
             return -EBADF;
         }
-        return lock_fcntl(f, cmd, (struct flock *)arg);
+        return lock_fd(proc, fd, file, cmd, (struct flock *)arg);
     default:
         return -EINVAL;
     }
 }
 
-long sys_pipe2(int *ufds, long flags) {
+long sys_pipe2(int *user_fds, long flags) {
+    // Check the flags; make the pipe
     if (flags & ~(long)(O_CLOEXEC | O_CLOFORK | O_NONBLOCK)) {
         return -EINVAL;
     }
@@ -524,20 +566,22 @@ long sys_pipe2(int *ufds, long flags) {
     if (err) {
         return err;
     }
-    int fdflags = open_to_fd_flags(flags);
+
+    // Install two descriptors; copy them out
+    int fd_flags = open_to_fd_flags(flags);
     for (int i = 0; i < 2; i++) {
         ends[i]->flags |= (int)(flags & O_NONBLOCK);
     }
 
-    int fds[2] = {fd_install(ends[0], 0, fdflags), -1};
+    int fds[2] = {fd_install(ends[0], 0, fd_flags), -1};
     if (fds[0] >= 0) {
-        fds[1] = fd_install(ends[1], 0, fdflags);
+        fds[1] = fd_install(ends[1], 0, fd_flags);
     }
-    if (fds[1] < 0 || copy_to_user(ufds, fds, sizeof(fds)) != 0) {
-        struct proc *p = curproc();
+    if (fds[1] < 0 || copy_to_user(user_fds, fds, sizeof(fds)) != 0) {
+        struct proc *proc = curproc();
         for (int i = 0; i < 2; i++) {
             if (fds[i] >= 0) {
-                fd_take(p, fds[i]);
+                fd_take(proc, fds[i]); // ours still: nobody else can know it
             }
             file_unref(ends[i]);
         }

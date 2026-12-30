@@ -25,27 +25,32 @@ void irq_register(uint8_t vector, irq_handler_t handler) {
     handlers[vector - IRQ_VECTOR_BASE] = handler;
 }
 
+// A vector no one has: for MSI, from above the ISA ones; 0 when they are gone.
 uint8_t irq_alloc_vector() {
-    static unsigned next = IRQ_VECTOR_MSI;
-    return next < IRQ_VECTOR_SPURIOUS ? (uint8_t)next++ : 0;
+    static unsigned next_vector = IRQ_VECTOR_MSI;
+    return next_vector < IRQ_VECTOR_SPURIOUS ? next_vector++ : 0;
 }
 
-void irq_dispatch(struct trapframe *tf) {
-    uint8_t vector = (uint8_t)tf->vector;
+void irq_dispatch(struct trapframe *frame) {
+    uint8_t vector = frame->vector;
 
+    // Spurious: nothing to do
     if (vector == IRQ_VECTOR_SPURIOUS) {
         return;
     }
 
+    // Call its handler
     irq_handler_t handler = handlers[vector - IRQ_VECTOR_BASE];
     if (handler) {
-        handler(tf);
+        handler(frame);
     } else {
         printf("irq: unhandled vector 0x%lx\n", (unsigned long)vector);
     }
 
-    apic_eoi();
-    random_irq(vector);
+    // Send EOI
+    apic_send_eoi();
+    random_add_interrupt(vector);
 
+    // Let another thread run?
     sched_preempt();
 }

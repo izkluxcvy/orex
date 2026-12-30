@@ -251,9 +251,9 @@ static char get_state_letter(const struct proc *proc) {
 static void write_terminal(struct kbuf *buf, const struct tty *tty) {
     if (!tty) {
         kbuf_printf(buf, "tty -\n");
-    } else if (tty == tty_fb()) {
+    } else if (tty == tty_get_fb()) {
         kbuf_printf(buf, "tty console\n");
-    } else if (tty == tty_serial()) {
+    } else if (tty == tty_get_serial()) {
         kbuf_printf(buf, "tty ttyS0\n");
     } else {
         kbuf_printf(buf, "tty pts/%d\n", tty->index);
@@ -281,7 +281,7 @@ static void write_thread(struct kbuf *buf, const struct thread *thread) {
     if (is_running(thread)) {
         state = thread->state == THREAD_RUNNING ? 'R' : 'r';
     }
-    kbuf_printf(buf, "thread %d %c %016lx %016lx %016lx\n", thread->utid, state,
+    kbuf_printf(buf, "thread %d %c %016lx %016lx %016lx\n", thread->user_tid, state,
                 thread->wchan, thread->sig.pending, thread->sig.blocked);
 }
 
@@ -301,8 +301,8 @@ static void write_status(struct kbuf *buf, const struct proc *proc) {
     // Say what it uses
     constexpr uint64_t ns_per_ms = 1000000;
     kbuf_printf(buf, "nice %d\n", proc->nice);
-    kbuf_printf(buf, "threads %d\n", proc->nthreads);
-    kbuf_printf(buf, "cpu_ms %lu\n", time_proc_cpu(proc) / ns_per_ms);
+    kbuf_printf(buf, "threads %d\n", proc->thread_count);
+    kbuf_printf(buf, "cpu_ms %lu\n", time_get_proc_cpu(proc) / ns_per_ms);
     kbuf_printf(buf, "start %ld\n", proc->start_time);
     write_memory(buf, proc);
     for (const struct thread *thread = proc->threads; thread;
@@ -341,9 +341,9 @@ static void write_fds(struct kbuf *buf, struct proc *proc) {
 
     for (const struct vm_area *area = get_first_area(proc); area;
          area = area->next) {
-        if (area->vn) {
+        if (area->vnode) {
             kbuf_printf(buf, "map ");
-            write_file_id(buf, area->vn);
+            write_file_id(buf, area->vnode);
         }
     }
 }
@@ -374,8 +374,8 @@ static void write_process_file(struct kbuf *buf, uint64_t ino) {
 static void write_partitions(struct kbuf *buf) {
     kbuf_printf(buf, "major minor  #blocks  name\n\n");
     const struct blkdev *dev;
-    for (int i = 0; (dev = blk_at(i)); i++) {
-        int major = dev->whole ? 259 : 254;
+    for (int i = 0; (dev = blk_get_device(i)); i++) {
+        int major = dev->parent_disk ? 259 : 254;
         kbuf_printf(buf, "%d %d %lu %s\n", major, i, dev->sectors / 2,
                     dev->name);
     }
@@ -383,9 +383,9 @@ static void write_partitions(struct kbuf *buf) {
 
 static void write_meminfo(struct kbuf *buf) {
     constexpr uint64_t page_kib = PAGE_SIZE / 1024;
-    uint64_t cache = blk_cache_bytes() / 1024;
-    kbuf_printf(buf, "total %lu\n", pmm_total_pages() * page_kib);
-    kbuf_printf(buf, "free %lu\n", pmm_free_pages() * page_kib);
+    uint64_t cache = blk_get_cache_size() / 1024;
+    kbuf_printf(buf, "total %lu\n", pmm_count_total_pages() * page_kib);
+    kbuf_printf(buf, "free %lu\n", pmm_count_free_pages() * page_kib);
     kbuf_printf(buf, "cache %lu\n", cache);
 }
 
@@ -405,7 +405,7 @@ static void write_file(struct kbuf *buf, uint64_t ino) {
         write_meminfo(buf);
         break;
     case CMDLINE_INO:
-        kbuf_printf(buf, "%s\n", cmdline());
+        kbuf_printf(buf, "%s\n", cmdline_get());
         break;
     case PARTITIONS_INO:
         write_partitions(buf);
@@ -548,7 +548,7 @@ static const struct vnode_ops procfs_vops = {
 
 static const struct fs_ops procfs_ops = {
     .vget = procfs_vget,
-    .usage = procfs_get_usage,
+    .get_usage = procfs_get_usage,
     .open = procfs_open,
 };
 

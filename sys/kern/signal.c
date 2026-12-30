@@ -17,472 +17,565 @@
 
 #define UNBLOCKABLE (SIGBIT(SIGKILL) | SIGBIT(SIGSTOP))
 
-struct sigq {
+struct queued_signal {
     struct siginfo info;
-    struct sigq *next;
+    struct queued_signal *next;
 };
 
-struct sigset_ref {
+// Where a signal waits: a thread's own set, or its process's.
+struct signal_set {
     uint64_t *pending;
-    struct siginfo *info;
-    struct sigq **queue;
+    struct siginfo *infos;
+    struct queued_signal **queue;
 };
 
-static struct sigset_ref of_proc(struct proc *p) {
-    return (struct sigset_ref){&p->sig_pending, p->sig_info, &p->sig_queue};
+static struct signal_set get_proc_set(struct proc *proc) {
+    return (struct signal_set){&proc->sig_pending, proc->sig_infos,
+                               &proc->sig_queue};
 }
 
-static struct sigset_ref of_thread(struct thread *t) {
-    return (struct sigset_ref){&t->sig.pending, t->sig.info, &t->sig.queue};
+static struct signal_set get_thread_set(struct thread *thread) {
+    return (struct signal_set){&thread->sig.pending, thread->sig.infos,
+                               &thread->sig.queue};
 }
 
-static void drop_all(struct proc *p, struct sigset_ref s, int sig);
+static void drop_signal(struct proc *proc, struct signal_set set, int sig);
 
-static int valid(long sig) { return sig > 0 && sig < NSIG; }
+static bool is_valid_signal(long sig) { return sig > 0 && sig < NSIG; }
 
-static int ignored_by_default(int sig) {
+// SIGCONT's continuing happens when it is sent; delivered, it is nothing.
+static bool is_ignored_by_default(int sig) {
     switch (sig) {
     case SIGCHLD:
     case SIGCONT:
     case SIGURG:
     case SIGWINCH:
-        return 1;
+        return true;
     default:
-        return 0;
+        return false;
     }
 }
 
-static int is_stop(int sig) {
+static bool is_stop_signal(int sig) {
     return sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU;
 }
 
-static uint64_t pending_for(struct thread *t) {
-    return t->sig.pending | t->proc->sig_pending;
+static uint64_t get_pending(struct thread *thread) {
+    return thread->sig.pending | thread->proc->sig_pending;
 }
 
-static void kick(struct thread *t) {
-    if (t->state == THREAD_BLOCKED && t->sleep_wq) {
-        waitq_remove(t->sleep_wq, t);
-        t->sleep_wq = nullptr;
-        sched_enqueue(t);
+static uint64_t get_deliverable(struct thread *thread) {
+    return get_pending(thread) & ~thread->sig.blocked;
+}
+
+// Out of an interruptible sleep, to look at what came.
+static void wake_thread(struct thread *thread) {
+    if (thread->state == THREAD_BLOCKED && thread->sleep_queue) {
+        waitq_remove(thread->sleep_queue, thread);
+        thread->sleep_queue = nullptr;
+        sched_enqueue(thread);
     }
 }
 
-void signal_kick_others_locked(struct proc *p) {
-    for (struct thread *t = p->threads; t; t = t->proc_next) {
-        if (t != curthread) {
-            kick(t);
+void signal_kick_others_locked(struct proc *proc) {
+    for (struct thread *thread = proc->threads; thread;
+         thread = thread->proc_next) {
+        if (thread != curthread) {
+            wake_thread(thread);
         }
     }
-    waitq_wakeup_all(&p->stop_wait);
+    waitq_wakeup_all(&proc->stop_wait);
 }
 
-static void tell_parent(struct proc *p, int code, int status) {
-    struct proc *up = p->parent;
-    if (!up) {
+// The parent learns of a stop or a continue, unless SA_NOCLDSTOP.
+static void tell_parent(struct proc *proc, int code, int status) {
+    struct proc *parent = proc->parent;
+    if (!parent) {
         return;
     }
-    waitq_wakeup_all(&up->child_exit);
-    const struct k_sigaction *act = &up->sig_actions[SIGCHLD];
-    if (!(act->flags & SA_NOCLDSTOP)) {
+    waitq_wakeup_all(&parent->child_exit);
+    const struct k_sigaction *action = &parent->sig_actions[SIGCHLD];
+    if (!(action->flags & SA_NOCLDSTOP)) {
         struct siginfo info = {.si_signo = SIGCHLD,
                                .si_code = code,
-                               .pid = p->pid,
-                               .uid = p->cred.ruid,
+                               .pid = proc->pid,
+                               .uid = proc->cred.ruid,
                                .status = status};
-        signal_send_info_locked(up, &info);
+        signal_send_info_locked(parent, &info);
     }
 }
 
-static void continue_locked(struct proc *p) {
-    if (p->stopped) {
-        p->stopped = 0;
-        p->stop_report = 0;
-        p->cont_report = 1;
-        waitq_wakeup_all(&p->stop_wait);
-        tell_parent(p, CLD_CONTINUED, SIGCONT);
+static void continue_proc(struct proc *proc) {
+    if (proc->stopped) {
+        proc->stopped = false;
+        proc->stop_unreported = false;
+        proc->continue_unreported = true;
+        waitq_wakeup_all(&proc->stop_wait);
+        tell_parent(proc, CLD_CONTINUED, SIGCONT);
     }
 }
 
-int signal_ignored_or_blocked(struct proc *p, int sig) {
-    return p->sig_actions[sig].handler == SIG_IGN ||
+bool signal_is_ignored_or_blocked(struct proc *proc, int sig) {
+    return proc->sig_actions[sig].handler == SIG_IGN ||
            (curthread->sig.blocked & SIGBIT(sig));
 }
 
-static int discarded(struct proc *p, int sig) {
-    uintptr_t h = p->sig_actions[sig].handler;
-    if (p->pid == 1 && h == SIG_DFL) {
-        return 1;
+static bool is_ignored(struct proc *proc, int sig) {
+    uintptr_t handler = proc->sig_actions[sig].handler;
+    if (proc->pid == 1 && handler == SIG_DFL) {
+        return true; // init only gets the signals it asked for, as on Linux
     }
     if (sig == SIGKILL) {
-        return 0;
+        return false;
     }
-    return h == SIG_IGN || (h == SIG_DFL && ignored_by_default(sig));
+    return handler == SIG_IGN ||
+           (handler == SIG_DFL && is_ignored_by_default(sig));
 }
 
-static int takes(struct thread *t, uint64_t bit) {
-    return (bit & ~t->sig.blocked) || (bit & t->sig.waitset);
+// Ignored, so not kept; but one blocked, by target or by every thread, is:
+// sigwait may want it. Not for init, which has no use for what it did not ask
+// for.
+static bool is_discarded(struct proc *proc, struct thread *target, int sig) {
+    if (!is_ignored(proc, sig)) {
+        return false;
+    }
+    if (proc->pid == 1) {
+        return true;
+    }
+    for (struct thread *thread = proc->threads; thread;
+         thread = thread->proc_next) {
+        bool is_target = !target || thread == target;
+        if (is_target && !(thread->sig.blocked & SIGBIT(sig))) {
+            return true;
+        }
+    }
+    return false;
 }
 
-static void wake_for(struct proc *p, int sig) {
-    uint64_t bit = SIGBIT(sig);
-    for (struct thread *t = p->threads; t; t = t->proc_next) {
-        if (takes(t, bit) && !(t->state == THREAD_BLOCKED && !t->sleep_wq)) {
-            kick(t);
+static bool can_take(struct thread *thread, uint64_t sig_bit) {
+    return (sig_bit & ~thread->sig.blocked) || (sig_bit & thread->sig.wait_set);
+}
+
+// A thread to take a process's signal: one asleep is woken; if one is
+// running, it sees the signal on its way out.
+static void wake_one_for(struct proc *proc, int sig) {
+    uint64_t sig_bit = SIGBIT(sig);
+    for (struct thread *thread = proc->threads; thread;
+         thread = thread->proc_next) {
+        bool is_uninterruptible =
+            thread->state == THREAD_BLOCKED && !thread->sleep_queue;
+        if (can_take(thread, sig_bit) && !is_uninterruptible) {
+            wake_thread(thread);
             return;
         }
     }
-    for (struct thread *t = p->threads; t; t = t->proc_next) {
-        if (takes(t, bit)) {
-            return;
-        }
+    // Else one in an uninterruptible wait looks once that is over
+}
+
+static void drop_from_all(struct proc *proc, int sig) {
+    drop_signal(proc, get_proc_set(proc), sig);
+    for (struct thread *thread = proc->threads; thread;
+         thread = thread->proc_next) {
+        drop_signal(proc, get_thread_set(thread), sig);
     }
 }
 
-static void stop_or_continue(struct proc *p, int sig) {
+// Stops and continues cancel each other, whatever the handlers.
+static void handle_stop_or_continue(struct proc *proc, int sig) {
     if (sig == SIGCONT) {
-        continue_locked(p);
-        for (int s = SIGSTOP; s <= SIGTTOU; s++) {
-            if (is_stop(s)) {
-                drop_all(p, of_proc(p), s);
-                for (struct thread *t = p->threads; t; t = t->proc_next) {
-                    drop_all(p, of_thread(t), s);
-                }
-            }
+        continue_proc(proc);
+        for (int stop = SIGSTOP; stop <= SIGTTOU; stop++) {
+            // the four stop signals have numbers in a row
+            drop_from_all(proc, stop);
         }
-    } else if (is_stop(sig)) {
-        drop_all(p, of_proc(p), SIGCONT);
-    } else if (sig == SIGKILL && p->stopped) {
-        waitq_wakeup_all(&p->stop_wait);
+    } else if (is_stop_signal(sig)) {
+        drop_signal(proc, get_proc_set(proc), SIGCONT);
+    } else if (sig == SIGKILL && proc->stopped) {
+        waitq_wakeup_all(&proc->stop_wait); // to die
     }
 }
 
-static int enqueue(struct proc *p, struct sigset_ref s,
-                   const struct siginfo *info) {
+// 1: now pending, 0: merged with one there already, or an error.
+static int enqueue_signal(struct proc *proc, struct signal_set set,
+                          const struct siginfo *info) {
+    // A classic one: later ones merge into the first
     int sig = info->si_signo;
     if (sig < SIGRTMIN) {
-        int merged = (*s.pending & SIGBIT(sig)) != 0;
-        if (!merged) {
-            s.info[sig] = *info;
+        if (*set.pending & SIGBIT(sig)) {
+            return 0;
         }
-        *s.pending |= SIGBIT(sig);
-        return !merged;
+        set.infos[sig] = *info;
+        *set.pending |= SIGBIT(sig);
+        return 1;
     }
-    struct sigq *q =
-        p->sig_queued < SIGQUEUE_MAX ? kmalloc(sizeof(*p)) : nullptr;
-    if (!q) {
+
+    // A real-time one: each at the end of the queue
+    if (proc->sig_queued_count >= SIGQUEUE_MAX) {
         return -EAGAIN;
     }
-    q->info = *info;
-    q->next = nullptr;
-    struct sigq **tail = s.queue;
-    while (*tail) {
-        tail = &(*tail)->next;
+    struct queued_signal *queued = kmalloc(sizeof(*queued));
+    if (!queued) {
+        return -EAGAIN;
     }
-    *tail = q;
-    p->sig_queued++;
-    *s.pending |= SIGBIT(sig);
+    *queued = (struct queued_signal){.info = *info};
+    struct queued_signal **end = set.queue;
+    while (*end) {
+        end = &(*end)->next;
+    }
+    *end = queued;
+    proc->sig_queued_count++;
+    *set.pending |= SIGBIT(sig);
     return 1;
 }
 
-int signal_send_info_locked(struct proc *p, const struct siginfo *info) {
+int signal_send_info_locked(struct proc *proc, const struct siginfo *info) {
     int sig = info->si_signo;
-    if (p->state != PROC_ALIVE) {
+    if (proc->state != PROC_ALIVE) {
         return 0;
     }
-    stop_or_continue(p, sig);
-    if (discarded(p, sig)) {
+    handle_stop_or_continue(proc, sig);
+    if (is_discarded(proc, nullptr, sig)) {
         return 0;
     }
-    int r = enqueue(p, of_proc(p), info);
-    if (r > 0 || sig < SIGRTMIN) {
-        wake_for(p, sig);
+    int added = enqueue_signal(proc, get_proc_set(proc), info);
+    if (added > 0 || sig < SIGRTMIN) {
+        wake_one_for(proc, sig);
     }
-    return r;
+    return added;
 }
 
-int signal_send_thread_locked(struct thread *t, const struct siginfo *info) {
-    struct proc *p = t->proc;
+int signal_send_thread_locked(struct thread *thread,
+                              const struct siginfo *info) {
+    struct proc *proc = thread->proc;
     int sig = info->si_signo;
-    if (p->state != PROC_ALIVE) {
+    if (proc->state != PROC_ALIVE) {
         return 0;
     }
-    stop_or_continue(p, sig);
-    if (discarded(p, sig)) {
+    handle_stop_or_continue(proc, sig);
+    if (is_discarded(proc, thread, sig)) {
         return 0;
     }
-    int r = enqueue(p, of_thread(t), info);
-    if (takes(t, SIGBIT(sig))) {
-        kick(t);
+    int added = enqueue_signal(proc, get_thread_set(thread), info);
+    if (can_take(thread, SIGBIT(sig))) {
+        wake_thread(thread);
     }
-    return r;
+    return added;
 }
 
-static struct siginfo kernel_info(int sig) {
+static struct siginfo make_kernel_info(int sig) {
     return (struct siginfo){.si_signo = sig, .si_code = SI_KERNEL};
 }
 
-void signal_send_locked(struct proc *p, int sig) {
-    struct siginfo info = kernel_info(sig);
-    signal_send_info_locked(p, &info);
+void signal_send_locked(struct proc *proc, int sig) {
+    struct siginfo info = make_kernel_info(sig);
+    signal_send_info_locked(proc, &info);
 }
 
-void signal_send(struct proc *p, int sig) {
+void signal_send(struct proc *proc, int sig) {
     uint64_t flags = spin_lock_irqsave(&sched_lock);
-    signal_send_locked(p, sig);
+    signal_send_locked(proc, sig);
     spin_unlock_irqrestore(&sched_lock, flags);
 }
 
-int signal_group_locked(int pgid, int sig) {
-    int found = 0;
-    for (struct proc *p = proc_list; p; p = p->all_next) {
-        if (p->pgid == pgid) {
-            signal_send_locked(p, sig);
-            found = 1;
+bool signal_send_group_locked(int pgid, int sig) {
+    bool found = false;
+    for (struct proc *proc = proc_list; proc; proc = proc->all_next) {
+        if (proc->pgid == pgid) {
+            signal_send_locked(proc, sig);
+            found = true;
         }
     }
     return found;
 }
 
-static int queued(struct sigset_ref s, int sig) {
-    for (struct sigq *q = *s.queue; q; q = q->next) {
-        if (q->info.si_signo == sig) {
-            return 1;
+static bool is_queued(struct signal_set set, int sig) {
+    for (struct queued_signal *queued = *set.queue; queued;
+         queued = queued->next) {
+        if (queued->info.si_signo == sig) {
+            return true;
         }
     }
-    return 0;
+    return false;
 }
 
-static void dequeue(struct proc *p, struct sigset_ref s, int sig,
-                    struct siginfo *out) {
-    if (sig < SIGRTMIN) {
-        *out = s.info[sig];
-        *s.pending &= ~SIGBIT(sig);
-        if (out->si_code == SI_TIMER) {
-            time_timer_taken(p, out);
-        }
-        return;
+// The oldest of sig off a queue; from the kernel, as it were, if none was kept.
+static struct siginfo take_from_queue(struct proc *proc, struct signal_set set,
+                                      int sig) {
+    struct queued_signal **link = set.queue;
+    while (*link && (*link)->info.si_signo != sig) {
+        link = &(*link)->next;
     }
-
-    struct sigq **pp = s.queue;
-    while (*pp && (*pp)->info.si_signo != sig) {
-        pp = &(*pp)->next;
+    struct queued_signal *queued = *link;
+    if (!queued) {
+        return make_kernel_info(sig);
     }
-    struct sigq *q = *pp;
-    if (q) {
-        *out = q->info;
-        *pp = q->next;
-        kfree(q);
-        p->sig_queued--;
-        if (out->si_code == SI_TIMER) {
-            time_timer_taken(p, out);
-        }
-    } else {
-        *out = kernel_info(sig);
-    }
-    if (!queued(s, sig)) {
-        *s.pending &= ~SIGBIT(sig);
-    }
+    struct siginfo info = queued->info;
+    *link = queued->next;
+    kfree(queued);
+    proc->sig_queued_count--;
+    return info;
 }
 
-static void take(struct thread *t, int sig, struct siginfo *out) {
-    if (t->sig.pending & SIGBIT(sig)) {
-        dequeue(t->proc, of_thread(t), sig, out);
-    } else {
-        dequeue(t->proc, of_proc(t->proc), sig, out);
+// Takes the next instance of sig off a pending set.
+static void dequeue_signal(struct proc *proc, struct signal_set set, int sig,
+                           struct siginfo *out) {
+    *out = sig < SIGRTMIN ? set.infos[sig] : take_from_queue(proc, set, sig);
+    if (sig < SIGRTMIN || !is_queued(set, sig)) {
+        *set.pending &= ~SIGBIT(sig);
+    }
+    if (out->si_code == SI_TIMER) {
+        time_take_timer_signal(proc, out);
     }
 }
 
-static void drop_all(struct proc *p, struct sigset_ref s, int sig) {
-    while (*s.pending & SIGBIT(sig)) {
+// The thread's own first, as they were meant for it.
+static void take_signal(struct thread *thread, int sig, struct siginfo *out) {
+    bool is_own = thread->sig.pending & SIGBIT(sig);
+    dequeue_signal(thread->proc,
+                   is_own ? get_thread_set(thread) : get_proc_set(thread->proc),
+                   sig, out);
+}
+
+static void drop_signal(struct proc *proc, struct signal_set set, int sig) {
+    while (*set.pending & SIGBIT(sig)) {
         struct siginfo unused;
-        dequeue(p, s, sig, &unused);
+        dequeue_signal(proc, set, sig, &unused);
     }
 }
 
 void signal_force(int sig, int code, uintptr_t addr) {
-    struct thread *t = curthread;
-    struct proc *p = t->proc;
+    struct thread *thread = curthread;
+    struct proc *proc = thread->proc;
     uint64_t flags = spin_lock_irqsave(&sched_lock);
 
-    if ((t->sig.blocked & SIGBIT(sig)) ||
-        p->sig_actions[sig].handler == SIG_IGN) {
-        p->sig_actions[sig].handler = SIG_DFL;
-        t->sig.blocked &= ~SIGBIT(sig);
+    // A fault that cannot be handled has to kill rather than loop.
+    if ((thread->sig.blocked & SIGBIT(sig)) ||
+        proc->sig_actions[sig].handler == SIG_IGN) {
+        proc->sig_actions[sig].handler = SIG_DFL;
+        thread->sig.blocked &= ~SIGBIT(sig);
     }
-    t->sig.info[sig] =
+    thread->sig.infos[sig] =
         (struct siginfo){.si_signo = sig, .si_code = code, .addr = addr};
-    t->sig.pending |= SIGBIT(sig);
+    thread->sig.pending |= SIGBIT(sig);
 
     spin_unlock_irqrestore(&sched_lock, flags);
 }
 
-int signal_pending() {
-    struct thread *t = curthread;
-    struct proc *p = t->proc;
-    return p &&
-           ((pending_for(t) & ~t->sig.blocked) || p->exiting || p->stopped);
+bool signal_is_pending() {
+    struct thread *thread = curthread;
+    struct proc *proc = thread->proc;
+    return proc && (get_deliverable(thread) || proc->exiting || proc->stopped);
 }
 
-int signal_killed() {
-    struct thread *t = curthread;
-    return t->proc && ((pending_for(t) & SIGBIT(SIGKILL)) || t->proc->exiting);
+bool signal_is_killed() {
+    struct thread *thread = curthread;
+    return thread->proc &&
+           ((get_pending(thread) & SIGBIT(SIGKILL)) || thread->proc->exiting);
 }
 
-static void finish_syscall(void *frame, int handler, uint64_t flags) {
+// A syscall that ended with a restartable EINTR: again, or EINTR.
+static void finish_syscall(void *frame, bool has_handler,
+                           uint64_t action_flags) {
     if (!frame_is_syscall(frame) || curthread->syscall_nr < 0) {
         return;
     }
-    long r = frame_retval(frame), again;
-    if (r == -ERESTARTNOINTR) {
-        again = 1;
-    } else if (r == -ERESTARTSYS) {
-        again = !handler || (flags & SA_RESTART);
-    } else if (r == -ERESTARTNOHAND) {
-        again = !handler;
-    } else {
+    bool restarts;
+    switch (frame_get_retval(frame)) {
+    case -ERESTARTNOINTR:
+        restarts = true;
+        break;
+    case -ERESTARTSYS:
+        restarts = !has_handler || (action_flags & SA_RESTART);
+        break;
+    case -ERESTARTNOHAND:
+        restarts = !has_handler;
+        break;
+    default:
         return;
     }
-
-    if (again) {
+    if (restarts) {
         frame_restart_syscall(frame, curthread->syscall_nr);
     } else {
         frame_set_retval(frame, -EINTR);
+        curthread->sleep_deadline = 0; // the next sleep is a new one
     }
     curthread->syscall_nr = -1;
 }
 
+// The default action of the stop signals: every thread of the process.
+static void stop_proc(struct proc *proc, int sig) {
+    // A terminal's stop signals mean nothing to an orphaned group.
+    if (sig != SIGSTOP && is_pgrp_orphaned_locked(proc->pgid)) {
+        return;
+    }
+    proc->stopped = true;
+    proc->stop_signal = sig;
+    proc->stop_unreported = true;
+    proc->continue_unreported = false;
+    tell_parent(proc, CLD_STOPPED, sig);
+    signal_kick_others_locked(proc);
+}
+
+// The mask for while the handler runs; returns the one to put back once it is
+// done.
+static uint64_t enter_handler_mask(struct thread *thread,
+                                   const struct k_sigaction *action, int sig) {
+    // From before sigsuspend, if that is what it interrupts
+    struct thread_sig *state = &thread->sig;
+    uint64_t old = state->has_saved_mask ? state->saved_mask : state->blocked;
+    state->has_saved_mask = false;
+    state->blocked |= action->mask & ~UNBLOCKABLE;
+    if (!(action->flags & SA_NODEFER)) {
+        state->blocked |= SIGBIT(sig);
+    }
+    return old;
+}
+
 void signal_deliver(void *frame) {
-    struct thread *t = curthread;
-    struct proc *p = t->proc;
-    if (!p) {
+    struct thread *thread = curthread;
+    struct proc *proc = thread->proc;
+    if (!proc) {
         return;
     }
 
     while (1) {
         uint64_t flags = spin_lock_irqsave(&sched_lock);
-        if (p->stopped && !(pending_for(t) & SIGBIT(SIGKILL))) {
-            waitq_sleep(&p->stop_wait);
+
+        // The process is going
+        if (proc->exiting) {
+            spin_unlock_irqrestore(&sched_lock, flags);
+            proc_thread_exit(0); // another thread ended it all, or exec'd
+        }
+
+        // Stopped: sleep until continued
+        if (proc->stopped && !(get_pending(thread) & SIGBIT(SIGKILL))) {
+            waitq_sleep(&proc->stop_wait); // until SIGCONT, SIGKILL or the end
             spin_unlock_irqrestore(&sched_lock, flags);
             continue;
         }
-        uint64_t ready = pending_for(t) & ~t->sig.blocked;
-        if (!ready) {
-            if (t->sig.restore) {
-                t->sig.blocked = t->sig.saved;
-                t->sig.restore = 0;
+
+        // Nothing to deliver: done
+        uint64_t deliverable = get_deliverable(thread);
+        if (!deliverable) {
+            // sigsuspend runs again, from scratch
+            if (thread->sig.has_saved_mask) {
+                thread->sig.blocked = thread->sig.saved_mask;
+                thread->sig.has_saved_mask = false;
             }
             spin_unlock_irqrestore(&sched_lock, flags);
-            finish_syscall(frame, 0, 0);
+            finish_syscall(frame, false, 0);
             return;
         }
 
-        int sig = __builtin_ctzll(ready) + 1;
+        // Take the lowest one
+        int sig = __builtin_ctzll(deliverable) + 1;
         struct siginfo info;
-        take(t, sig, &info);
-        struct k_sigaction act = p->sig_actions[sig];
+        take_signal(thread, sig, &info);
+        struct k_sigaction action = proc->sig_actions[sig];
+        bool is_default = action.handler == SIG_DFL;
 
-        if (act.handler == SIG_IGN ||
-            (act.handler == SIG_DFL && ignored_by_default(sig))) {
+        // Ignore it, or stop
+        if (action.handler == SIG_IGN ||
+            (is_default && is_ignored_by_default(sig))) {
             spin_unlock_irqrestore(&sched_lock, flags);
             continue;
         }
-        if (act.handler == SIG_DFL && is_stop(sig)) {
-            if (sig == SIGSTOP || !pgrp_orphaned_locked(p->pgid)) {
-                p->stopped = 1;
-                p->stop_sig = sig;
-                p->stop_report = 1;
-                p->cont_report = 0;
-                tell_parent(p, CLD_STOPPED, sig);
-                signal_kick_others_locked(p);
-            }
+        if (is_default && is_stop_signal(sig)) {
+            stop_proc(proc, sig);
             spin_unlock_irqrestore(&sched_lock, flags);
             continue;
         }
-        if (act.handler == SIG_DFL) {
+
+        // Any other default action is the end
+        if (is_default) {
             spin_unlock_irqrestore(&sched_lock, flags);
             proc_exit(W_SIGNALED(sig));
         }
 
-        uint64_t old = t->sig.restore ? t->sig.saved : t->sig.blocked;
-        t->sig.restore = 0;
-        t->sig.blocked |= act.mask & ~UNBLOCKABLE;
-        if (!(act.flags & SA_NODEFER)) {
-            t->sig.blocked |= SIGBIT(sig);
-        }
-        if (act.flags & SA_RESETHAND) {
-            p->sig_actions[sig].handler = SIG_DFL;
-            p->sig_actions[sig].flags &= ~(uint16_t)SA_SIGINFO;
+        // A handler: set the mask while it runs
+        uint64_t old_mask = enter_handler_mask(thread, &action, sig);
+        if (action.flags & SA_RESETHAND) {
+            proc->sig_actions[sig].handler = SIG_DFL;
+            proc->sig_actions[sig].flags &= ~(uint64_t)SA_SIGINFO;
         }
         spin_unlock_irqrestore(&sched_lock, flags);
 
-        finish_syscall(frame, 1, act.flags);
-        if (signal_frame_push(frame, &act, &info, old, &t->sig.altstack) != 0) {
+        // Push its frame on the user stack
+        finish_syscall(frame, true, action.flags);
+        if (signal_frame_push(frame, &action, &info, old_mask,
+                              &thread->sig.alt_stack) != 0) {
             proc_exit(W_SIGNALED(SIGSEGV));
         }
-        return;
+        return; // one handler at a time; the rest wait for its sigreturn
     }
 }
 
-void signal_thread_init(struct thread *t, struct thread *from) {
-    t->sig = (struct thread_sig){0};
-    t->sig.blocked = from ? from->sig.blocked : 0;
-    t->sig.altstack = (struct k_stack){.flags = SS_DISABLE};
-    waitq_init(&t->sig_wait);
+// A new thread keeps its creator's mask; its alternate stack starts off.
+void signal_thread_init(struct thread *thread, struct thread *creator) {
+    thread->sig = (struct thread_sig){0};
+    thread->sig.blocked = creator ? creator->sig.blocked : 0;
+    thread->sig.alt_stack = (struct k_stack){.flags = SS_DISABLE};
+    waitq_init(&thread->sig_wait);
 }
 
-void signal_thread_exit(struct thread *t) {
+void signal_thread_exit(struct thread *thread) {
     uint64_t flags = spin_lock_irqsave(&sched_lock);
-    while (t->sig.queue) {
-        struct sigq *q = t->sig.queue;
-        t->sig.queue = q->next;
-        kfree(q);
-        t->proc->sig_queued--;
+    while (thread->sig.queue) {
+        struct queued_signal *queued = thread->sig.queue;
+        thread->sig.queue = queued->next;
+        kfree(queued);
+        thread->proc->sig_queued_count--;
     }
-    t->sig.pending = 0;
+    thread->sig.pending = 0;
     spin_unlock_irqrestore(&sched_lock, flags);
 }
 
+// The child's one thread is a copy of the caller, altstack and all.
 void signal_fork(struct proc *child, struct proc *parent) {
     for (int sig = 1; sig < NSIG; sig++) {
         child->sig_actions[sig] = parent->sig_actions[sig];
     }
-    struct thread *t = child->threads;
-    signal_thread_init(t, curthread);
-    t->sig.altstack = curthread->sig.altstack;
+    struct thread *thread = child->threads;
+    signal_thread_init(thread, curthread);
+    thread->sig.alt_stack = curthread->sig.alt_stack;
     child->sig_pending = 0;
 }
 
-void signal_exec(struct proc *p) {
+// Caught signals revert to the default; ignored ones stay ignored.
+void signal_exec(struct proc *proc) {
     uint64_t flags = spin_lock_irqsave(&sched_lock);
     for (int sig = 1; sig < NSIG; sig++) {
-        if (p->sig_actions[sig].handler != SIG_IGN) {
-            p->sig_actions[sig] = (struct k_sigaction){0};
+        if (proc->sig_actions[sig].handler != SIG_IGN) {
+            proc->sig_actions[sig] = (struct k_sigaction){0};
         }
     }
-    curthread->sig.altstack = (struct k_stack){.flags = SS_DISABLE};
+    curthread->sig.alt_stack = (struct k_stack){.flags = SS_DISABLE};
     spin_unlock_irqrestore(&sched_lock, flags);
 }
 
-void signal_exit(struct proc *p) {
+void signal_exit(struct proc *proc) {
     uint64_t flags = spin_lock_irqsave(&sched_lock);
-    while (p->sig_queue) {
-        struct sigq *q = p->sig_queue;
-        p->sig_queue = q->next;
-        kfree(q);
+    while (proc->sig_queue) {
+        struct queued_signal *queued = proc->sig_queue;
+        proc->sig_queue = queued->next;
+        kfree(queued);
     }
-    p->sig_queued = 0;
-    p->sig_pending = 0;
+    proc->sig_queued_count = 0;
+    proc->sig_pending = 0;
     spin_unlock_irqrestore(&sched_lock, flags);
 }
 
-static int may_signal(struct proc *from, struct proc *to) {
-    const struct cred *f = &from->cred, *t = &to->cred;
-    return f->euid == 0 || f->ruid == t->ruid || f->ruid == t->suid ||
-           f->euid == t->ruid || f->euid == t->suid;
+static bool can_signal(struct proc *sender, struct proc *receiver, int sig) {
+    if (sig == SIGCONT && sender->sid == receiver->sid) {
+        return true; // a shell's fg, whatever the job has become
+    }
+    const struct cred *own = &sender->cred, *target = &receiver->cred;
+    return own->euid == 0 || own->ruid == target->ruid ||
+           own->ruid == target->suid || own->euid == target->ruid ||
+           own->euid == target->suid;
 }
 
-static struct siginfo user_info(int sig, int code) {
+static struct siginfo make_user_info(int sig, int code) {
     struct proc *self = curproc();
     return (struct siginfo){.si_signo = sig,
                             .si_code = code,
@@ -490,326 +583,381 @@ static struct siginfo user_info(int sig, int code) {
                             .uid = self->cred.ruid};
 }
 
+// pid > 0: that process; 0: our group; -1: everyone but init and us; below:
+// group -pid.
+static bool is_kill_target(struct proc *proc, long pid) {
+    if (pid > 0) {
+        return proc->pid == pid;
+    }
+    if (pid == -1) {
+        return proc->pid != 1 && proc != curproc();
+    }
+    return proc->pgid == (pid == 0 ? curproc()->pgid : (int)-pid);
+}
+
 long sys_kill(long pid, long sig) {
-    if (sig != 0 && !valid(sig)) {
+    if (sig != 0 && !is_valid_signal(sig)) {
         return -EINVAL;
     }
-    struct proc *self = curproc();
-    struct siginfo info = user_info((int)sig, SI_USER);
+    struct siginfo info = make_user_info(sig, SI_USER);
     uint64_t flags = spin_lock_irqsave(&sched_lock);
-    int found = 0;
-    int allowed = 0;
+    bool found = false;
+    bool allowed = false;
     long err = 0;
 
-    int pgid = pid == 0 ? self->pgid : (int)-pid;
-    for (struct proc *p = proc_list; p; p = p->all_next) {
-        int match = pid > 0     ? p->pid == pid
-                    : pid == -1 ? p->pid != 1 && p != self
-                                : p->pgid == pgid;
-        if (!match || p->state != PROC_ALIVE) {
+    for (struct proc *proc = proc_list; proc; proc = proc->all_next) {
+        if (!is_kill_target(proc, pid) || proc->state != PROC_ALIVE) {
             continue;
         }
-        found = 1;
-        if (!may_signal(self, p)) {
+        found = true;
+        if (!can_signal(curproc(), proc, sig)) {
             continue;
         }
-        allowed = 1;
+        allowed = true;
         if (sig) {
-            long r = signal_send_info_locked(p, &info);
-            err = r < 0 ? r : err;
+            long added = signal_send_info_locked(proc, &info);
+            err = added < 0 ? added : err;
         }
     }
 
     spin_unlock_irqrestore(&sched_lock, flags);
-    return !found ? -ESRCH : !allowed ? -EPERM : err;
+    if (!found) {
+        return -ESRCH;
+    }
+    return allowed ? err : -EPERM;
 }
 
+// To one thread; tgid -1 is tkill's "whichever process it is in".
 long sys_tgkill(long tgid, long tid, long sig) {
-    if ((sig != 0 && !valid(sig)) || tid <= 0 || (tgid != -1 && tgid <= 0)) {
+    if ((sig != 0 && !is_valid_signal(sig)) || tid <= 0 ||
+        (tgid != -1 && tgid <= 0)) {
         return -EINVAL;
     }
-    struct siginfo info = user_info((int)sig, SI_TKILL);
+    struct siginfo info = make_user_info(sig, SI_TKILL);
     uint64_t flags = spin_lock_irqsave(&sched_lock);
-    struct thread *t = proc_find_thread_locked((pid_t)tid);
+    struct thread *thread = proc_find_thread_locked(tid);
     long err = 0;
-    if (!t || (tgid != -1 && t->proc->pid != tgid) ||
-        t->proc->state != PROC_ALIVE) {
+    if (!thread || (tgid != -1 && thread->proc->pid != tgid) ||
+        thread->proc->state != PROC_ALIVE) {
         err = -ESRCH;
-    } else if (!may_signal(curproc(), t->proc)) {
+    } else if (!can_signal(curproc(), thread->proc, sig)) {
         err = -EPERM;
     } else if (sig) {
-        err = signal_send_thread_locked(t, &info);
+        err = signal_send_thread_locked(thread, &info);
     }
     spin_unlock_irqrestore(&sched_lock, flags);
     return err < 0 ? err : 0;
 }
 
-long sys_rt_sigqueueinfo(long pid, long sig, const struct siginfo *uinfo) {
+long sys_rt_sigqueueinfo(long pid, long sig, const struct siginfo *user_info) {
+    // Copy the info in; may it be sent?
     struct siginfo info;
-    if (copy_from_user(&info, uinfo, sizeof(info)) != 0) {
+    if (copy_from_user(&info, user_info, sizeof(info)) != 0) {
         return -EFAULT;
     }
-    if ((sig != 0 && !valid(sig)) || pid <= 0) {
+    if ((sig != 0 && !is_valid_signal(sig)) || pid <= 0) {
         return -EINVAL;
     }
     struct proc *self = curproc();
     if (info.si_code >= 0 && pid != self->pid) {
-        return -EPERM;
+        return -EPERM; // SI_USER and kernel codes are not to be forged
     }
-    info.si_signo = (int)sig;
+
+    // Fill in our part; send it
+    info.si_signo = sig;
     info.pid = self->pid;
     info.uid = self->cred.ruid;
-    uint64_t f = spin_lock_irqsave(&sched_lock);
-    struct proc *p = proc_find_locked((pid_t)pid);
-    long err = !p || p->state != PROC_ALIVE ? -ESRCH
-               : !may_signal(self, p)       ? -EPERM
-               : sig                        ? signal_send_info_locked(p, &info)
-                                            : 0;
-    spin_unlock_irqrestore(&sched_lock, f);
+    uint64_t flags = spin_lock_irqsave(&sched_lock);
+    struct proc *proc = proc_find_locked(pid);
+    long err = 0;
+    if (!proc || proc->state != PROC_ALIVE) {
+        err = -ESRCH;
+    } else if (!can_signal(self, proc, sig)) {
+        err = -EPERM;
+    } else if (sig) {
+        err = signal_send_info_locked(proc, &info);
+    }
+    spin_unlock_irqrestore(&sched_lock, flags);
     return err < 0 ? err : 0;
 }
 
-long sys_rt_sigaction(long sig, const struct k_sigaction *uact,
-                      struct k_sigaction *uold, long setsize) {
-    if (!valid(sig) || setsize != sizeof(uint64_t)) {
+long sys_rt_sigaction(long sig, const struct k_sigaction *user_action,
+                      struct k_sigaction *user_old, long set_size) {
+    // Check the signal; read the new action
+    if (!is_valid_signal(sig) || set_size != sizeof(uint64_t)) {
         return -EINVAL;
     }
-    if (uact && (sig == SIGKILL || sig == SIGSTOP)) {
+    if (user_action && (sig == SIGKILL || sig == SIGSTOP)) {
         return -EINVAL;
     }
-
-    struct k_sigaction act;
-    if (uact && copy_from_user(&act, uact, sizeof(act)) != 0) {
+    struct k_sigaction action;
+    if (user_action &&
+        copy_from_user(&action, user_action, sizeof(action)) != 0) {
         return -EFAULT;
     }
 
-    struct proc *p = curproc();
+    // Set it; drop what it now ignores
+    struct proc *proc = curproc();
     uint64_t flags = spin_lock_irqsave(&sched_lock);
-    struct k_sigaction old = p->sig_actions[sig];
-    if (uact) {
-        act.mask &= ~UNBLOCKABLE;
-        p->sig_actions[sig] = act;
-        if (discarded(p, (int)sig)) {
-            drop_all(p, of_proc(p), (int)sig);
-            for (struct thread *t = p->threads; t; t = t->proc_next) {
-                drop_all(p, of_thread(t), (int)sig);
-            }
+    struct k_sigaction old_action = proc->sig_actions[sig];
+    if (user_action) {
+        action.mask &= ~UNBLOCKABLE;
+        proc->sig_actions[sig] = action;
+        if (is_ignored(proc, sig)) {
+            drop_from_all(proc, sig);
         }
     }
     spin_unlock_irqrestore(&sched_lock, flags);
 
-    if (uold && copy_to_user(uold, &old, sizeof(old)) != 0) {
+    // Copy the old one to the user
+    if (user_old &&
+        copy_to_user(user_old, &old_action, sizeof(old_action)) != 0) {
         return -EFAULT;
     }
     return 0;
 }
 
-long sys_rt_sigprocmask(long how, const uint64_t *uset, uint64_t *uold,
-                        long setsize) {
-    if (setsize != sizeof(uint64_t)) {
+long sys_rt_sigprocmask(long how, const uint64_t *user_set, uint64_t *user_old,
+                        long set_size) {
+    // Read the set from the user
+    if (set_size != sizeof(uint64_t)) {
         return -EINVAL;
     }
     uint64_t set = 0;
-    if (uset && copy_from_user(&set, uset, sizeof(set)) != 0) {
+    if (user_set && copy_from_user(&set, user_set, sizeof(set)) != 0) {
         return -EFAULT;
     }
 
-    struct thread *t = curthread;
+    // Change the mask
+    struct thread *thread = curthread;
     uint64_t flags = spin_lock_irqsave(&sched_lock);
-    uint64_t old = t->sig.blocked;
+    uint64_t old_mask = thread->sig.blocked;
     long err = 0;
-
-    if (uset) {
+    if (user_set) {
         switch (how) {
         case SIG_BLOCK:
-            t->sig.blocked |= set;
+            thread->sig.blocked |= set;
             break;
         case SIG_UNBLOCK:
-            t->sig.blocked &= ~set;
+            thread->sig.blocked &= ~set;
             break;
         case SIG_SETMASK:
-            t->sig.blocked = set;
+            thread->sig.blocked = set;
             break;
         default:
             err = -EINVAL;
         }
-        t->sig.blocked &= ~UNBLOCKABLE;
-        uint64_t moved = t->proc->sig_pending & t->sig.blocked & ~old;
+        thread->sig.blocked &= ~UNBLOCKABLE;
+
+        // What the process has pending and this thread now blocks may be
+        // another thread's to take.
+        uint64_t moved =
+            thread->proc->sig_pending & thread->sig.blocked & ~old_mask;
         for (int sig = 1; moved; sig++, moved >>= 1) {
             if (moved & 1) {
-                wake_for(t->proc, sig);
+                wake_one_for(thread->proc, sig);
             }
         }
     }
     spin_unlock_irqrestore(&sched_lock, flags);
 
-    if (!err && uold && copy_to_user(uold, &old, sizeof(old)) != 0) {
+    // Copy the old mask to the user
+    if (!err && user_old &&
+        copy_to_user(user_old, &old_mask, sizeof(old_mask)) != 0) {
         return -EFAULT;
     }
-    return err;
+    return err; // newly unblocked signals go out on the way back to user
 }
 
-long sys_rt_sigpending(uint64_t *uset, long setsize) {
-    if (setsize != sizeof(uint64_t)) {
+long sys_rt_sigpending(uint64_t *user_set, long set_size) {
+    if (set_size != sizeof(uint64_t)) {
         return -EINVAL;
     }
-    struct thread *t = curthread;
-    uint64_t set = pending_for(t) & t->sig.blocked;
-    return copy_to_user(uset, &set, sizeof(set));
+    struct thread *thread = curthread;
+    uint64_t set = get_pending(thread) & thread->sig.blocked;
+    return copy_to_user(user_set, &set, sizeof(set));
 }
 
-long sys_rt_sigsuspend(const uint64_t *umask, long setsize) {
+// Sleeps until a signal the mask lets through; its handler returns EINTR.
+long sys_rt_sigsuspend(const uint64_t *user_mask, long set_size) {
+    // Read the new mask from the user
     uint64_t mask;
-    if (setsize != sizeof(uint64_t)) {
+    if (set_size != sizeof(uint64_t)) {
         return -EINVAL;
     }
-    if (copy_from_user(&mask, umask, sizeof(mask)) != 0) {
+    if (copy_from_user(&mask, user_mask, sizeof(mask)) != 0) {
         return -EFAULT;
     }
-    struct thread *t = curthread;
+
+    // Swap it in; sleep until a signal
+    struct thread *thread = curthread;
     uint64_t flags = spin_lock_irqsave(&sched_lock);
-    t->sig.saved = t->sig.blocked;
-    t->sig.restore = 1;
-    t->sig.blocked = mask & ~UNBLOCKABLE;
-    while (!signal_pending()) {
-        waitq_sleep_intr(&t->sig_wait);
+    thread->sig.saved_mask = thread->sig.blocked;
+    thread->sig.has_saved_mask = true;
+    thread->sig.blocked = mask & ~UNBLOCKABLE;
+    while (!signal_is_pending()) {
+        waitq_sleep_intr(&thread->sig_wait);
     }
     spin_unlock_irqrestore(&sched_lock, flags);
     return -ERESTARTNOHAND;
 }
 
-void signal_mask_during(uint64_t mask) {
-    struct thread *t = curthread;
+// pselect and ppoll: a mask for the wait, put back on the way out.
+void signal_set_wait_mask(uint64_t mask) {
+    struct thread *thread = curthread;
     uint64_t flags = spin_lock_irqsave(&sched_lock);
-    t->sig.saved = t->sig.blocked;
-    t->sig.restore = 1;
-    t->sig.blocked = mask & ~UNBLOCKABLE;
+    thread->sig.saved_mask = thread->sig.blocked;
+    thread->sig.has_saved_mask = true;
+    thread->sig.blocked = mask & ~UNBLOCKABLE;
     spin_unlock_irqrestore(&sched_lock, flags);
 }
 
-void signal_mask_end(long ret) {
-    struct thread *t = curthread;
-    if (ret == -ERESTARTNOHAND && signal_pending()) {
+// Unless a handler is about to run under it, which puts it back itself.
+void signal_restore_mask(long result) {
+    struct thread *thread = curthread;
+    if (result == -ERESTARTNOHAND && signal_is_pending()) {
         return;
     }
     uint64_t flags = spin_lock_irqsave(&sched_lock);
-    t->sig.blocked = t->sig.saved;
-    t->sig.restore = 0;
+    thread->sig.blocked = thread->sig.saved_mask;
+    thread->sig.has_saved_mask = false;
     spin_unlock_irqrestore(&sched_lock, flags);
 }
 
 long sys_pause() {
     uint64_t flags = spin_lock_irqsave(&sched_lock);
-    while (!signal_pending()) {
+    while (!signal_is_pending()) {
         waitq_sleep_intr(&curthread->sig_wait);
     }
     spin_unlock_irqrestore(&sched_lock, flags);
     return -ERESTARTNOHAND;
 }
 
-long sys_rt_sigtimedwait(const uint64_t *uset, struct siginfo *uinfo,
-                         const void *utimeout, long setsize) {
+long sys_rt_sigtimedwait(const uint64_t *user_set, struct siginfo *user_info,
+                         const void *user_timeout, long set_size) {
+    // Read the set and the timeout
     uint64_t set;
-    struct k_timespec ts = {0};
-    if (setsize != sizeof(uint64_t)) {
+    if (set_size != sizeof(set)) {
         return -EINVAL;
     }
-    if (copy_from_user(&set, uset, sizeof(set)) != 0 ||
-        (utimeout && copy_from_user(&ts, utimeout, sizeof(ts)) != 0)) {
+    if (copy_from_user(&set, user_set, sizeof(set)) != 0) {
         return -EFAULT;
     }
-    if (utimeout && (ts.sec < 0 || ts.nsec < 0 || ts.nsec >= NSEC)) {
-        return -EINVAL;
-    }
     uint64_t deadline = 0;
-    if (utimeout) {
-        deadline = time_get_mono() + (uint64_t)(ts.sec * NSEC + ts.nsec);
+    if (user_timeout) {
+        int64_t timeout;
+        int err = copy_timespec_in(user_timeout, &timeout);
+        if (err) {
+            return err;
+        }
+        deadline = time_get_mono() + (uint64_t)timeout;
     }
     set &= ~UNBLOCKABLE;
 
-    struct thread *t = curthread;
+    // Take one of them, or sleep until one comes
+    struct thread *thread = curthread;
     struct siginfo info;
     uint64_t flags = spin_lock_irqsave(&sched_lock);
-    long ret;
+    long result;
     while (1) {
-        uint64_t hit = pending_for(t) & set;
-        if (hit) {
-            int sig = __builtin_ctzll(hit) + 1;
-            take(t, sig, &info);
-            ret = sig;
+        uint64_t ready = get_pending(thread) & set;
+        if (ready) {
+            int sig = __builtin_ctzll(ready) + 1;
+            take_signal(thread, sig, &info);
+            result = sig;
             break;
         }
-        if (signal_pending()) {
-            ret = -EINTR;
+        if (signal_is_pending()) {
+            result = -EINTR; // another signal's handler comes first
             break;
         }
-        t->sig.waitset = set;
-        int r = utimeout ? sleep_until(&t->sig_wait, deadline)
-                         : waitq_sleep_intr(&t->sig_wait);
-        t->sig.waitset = 0;
-        if (r == -ETIMEDOUT) {
-            ret = -EAGAIN;
+        thread->sig.wait_set = set;
+        int err = user_timeout ? sleep_until(&thread->sig_wait, deadline)
+                               : waitq_sleep_intr(&thread->sig_wait);
+        thread->sig.wait_set = 0;
+        if (err == -ETIMEDOUT) {
+            result = -EAGAIN;
             break;
         }
     }
     spin_unlock_irqrestore(&sched_lock, flags);
-    if (ret > 0 && uinfo && copy_to_user(uinfo, &info, sizeof(info)) != 0) {
+
+    // Tell the user who sent it
+    if (result > 0 && user_info &&
+        copy_to_user(user_info, &info, sizeof(info)) != 0) {
         return -EFAULT;
     }
-    return ret;
+    return result;
 }
 
-long sys_sigaltstack(const struct k_stack *uss, struct k_stack *uold) {
-    struct thread *t = curthread;
-    uintptr_t sp = frame_user_sp(t->frame);
-    struct k_stack cur = t->sig.altstack;
-    int on =
-        !(cur.flags & SS_DISABLE) && sp >= cur.sp && sp - cur.sp < cur.size;
-    if (uss) {
-        struct k_stack ss;
-        if (copy_from_user(&ss, uss, sizeof(ss)) != 0) {
+static int check_alt_stack(const struct k_stack *stack) {
+    if (stack->flags & ~(SS_DISABLE | SS_ONSTACK)) {
+        return -EINVAL;
+    }
+    return (stack->flags & SS_DISABLE) || stack->size >= MINSIGSTKSZ ? 0
+                                                                     : -ENOMEM;
+}
+
+static void set_alt_stack(struct thread *thread, const struct k_stack *stack) {
+    if (stack->flags & SS_DISABLE) {
+        thread->sig.alt_stack = (struct k_stack){.flags = SS_DISABLE};
+    } else {
+        thread->sig.alt_stack =
+            (struct k_stack){.sp = stack->sp, .size = stack->size};
+    }
+}
+
+long sys_sigaltstack(const struct k_stack *user_stack,
+                     struct k_stack *user_old) {
+    // On it now?
+    struct thread *thread = curthread;
+    uintptr_t sp = frame_get_user_sp(thread->frame);
+    struct k_stack old_stack = thread->sig.alt_stack;
+    bool is_in_use = !(old_stack.flags & SS_DISABLE) && sp >= old_stack.sp &&
+                     sp - old_stack.sp < old_stack.size;
+
+    // Set a new one, unless we are on the old
+    if (user_stack) {
+        struct k_stack new_stack;
+        if (copy_from_user(&new_stack, user_stack, sizeof(new_stack)) != 0) {
             return -EFAULT;
         }
-        if (on) {
+        if (is_in_use) {
             return -EPERM;
         }
-        if (ss.flags & ~(SS_DISABLE | SS_ONSTACK)) {
-            return -EINVAL;
+        int err = check_alt_stack(&new_stack);
+        if (err) {
+            return err;
         }
-        if (ss.flags & SS_DISABLE) {
-            ss = (struct k_stack){.flags = SS_DISABLE};
-        } else if (ss.size < MINSIGSTKSZ) {
-            return -ENOMEM;
-        } else {
-            ss.flags = 0;
-        }
-        t->sig.altstack = ss;
+        set_alt_stack(thread, &new_stack);
     }
-    if (uold) {
-        cur.flags = on ? SS_ONSTACK : cur.flags & SS_DISABLE;
-        return copy_to_user(uold, &cur, sizeof(cur));
+
+    // Copy the old one to the user
+    if (user_old) {
+        old_stack.flags = is_in_use ? SS_ONSTACK : old_stack.flags & SS_DISABLE;
+        return copy_to_user(user_old, &old_stack, sizeof(old_stack));
     }
     return 0;
 }
 
 long sys_rt_sigreturn() {
-    struct thread *t = curthread;
+    // Pop the frame
+    struct thread *thread = curthread;
     uint64_t blocked;
-    struct k_stack alt;
-    long rax;
-    t->syscall_nr = -1;
-    if (signal_frame_pop(t->frame, &blocked, &alt, &rax) != 0) {
+    struct k_stack alt_stack;
+    long retval;
+    thread->syscall_nr = -1; // whatever retval says, this is no restart
+    if (signal_frame_pop(thread->frame, &blocked, &alt_stack, &retval) != 0) {
         proc_exit(W_SIGNALED(SIGSEGV));
     }
+
+    // Put back the mask and the alternate stack, which the handler may have
+    // changed
     uint64_t flags = spin_lock_irqsave(&sched_lock);
-    t->sig.blocked = blocked & ~UNBLOCKABLE;
-    if (!(alt.flags & ~(SS_DISABLE | SS_ONSTACK)) &&
-        ((alt.flags & SS_DISABLE) || alt.size >= MINSIGSTKSZ)) {
-        t->sig.altstack =
-            alt.flags & SS_DISABLE
-                ? (struct k_stack){.flags = SS_DISABLE}
-                : (struct k_stack){.sp = alt.sp, .size = alt.size};
+    thread->sig.blocked = blocked & ~UNBLOCKABLE;
+    if (check_alt_stack(&alt_stack) == 0) {
+        set_alt_stack(thread, &alt_stack);
     }
     spin_unlock_irqrestore(&sched_lock, flags);
-    return rax;
+    return retval;
 }

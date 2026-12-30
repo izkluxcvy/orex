@@ -13,264 +13,366 @@
 #include <vm.h>
 #include <waitq.h>
 
+// A futex is its address space and address, or for one in shared memory
+// without FUTEX_PRIVATE_FLAG, the object and offset every mapping agrees
+// on. Each waiter sleeps on its own queue, so signals and timeouts reach it
+// as in any other sleep.
+
+struct futex_key {
+    void *space;     // a vmspace, or a vobj
+    uint64_t offset; // the address, or the offset in the object
+};
+
 struct waiter {
-    void *vm;
-    uintptr_t addr;
+    struct futex_key key;
     uint32_t bitset;
-    int woken;
-    struct waitq wq;
+    bool is_woken;
+    struct waitq wait_queue;
     struct waiter *next;
 };
 
-static struct waiter *waiters;
+static struct futex_key get_key(uint32_t *user_word, bool is_private) {
+    struct futex_key key;
+    vm_get_futex_key(curproc()->vm, (uintptr_t)user_word, is_private,
+                     &key.space, &key.offset);
+    return key;
+}
 
-static int wake_locked(void *vm, uintptr_t addr, int n, uint32_t bitset) {
-    int done = 0;
-    for (struct waiter **pp = &waiters; *pp && done < n;) {
-        struct waiter *w = *pp;
-        if (w->vm == vm && w->addr == addr && (w->bitset & bitset)) {
-            *pp = w->next;
-            w->woken = 1;
-            waitq_wakeup_all(&w->wq);
-            done++;
-        } else {
-            pp = &w->next;
-        }
+static bool is_waiting_on(const struct waiter *waiter, struct futex_key key) {
+    return waiter->key.space == key.space && waiter->key.offset == key.offset;
+}
+
+static void append_waiter(struct waiter **list, struct waiter *waiter) {
+    while (*list) {
+        list = &(*list)->next;
     }
-    return done;
+    waiter->next = nullptr;
+    *list = waiter;
 }
 
-int futex_wake(struct vmspace *vm, uintptr_t addr, int n) {
-    uint64_t flags = spin_lock_irqsave(&sched_lock);
-    int done = wake_locked(vm, addr, n, FUTEX_BITSET_MATCH_ANY);
-    spin_unlock_irqrestore(&sched_lock, flags);
-    return done;
-}
-
-static int load_locked(uint32_t *uaddr, uint32_t *out) {
-    return __uaccess_copy(out, uaddr, sizeof(*out)) != 0;
-}
-
-static long check(uint32_t *uaddr) {
-    if ((uintptr_t)uaddr & 3) {
+// Checks the word, and has its page mapped, so that it can be read with a lock
+// held.
+static long fault_in_word(uint32_t *user_word) {
+    if ((uintptr_t)user_word % sizeof(*user_word)) {
         return -EINVAL;
     }
-    return uaccess_prepare(uaddr, sizeof(*uaddr), 0) ? -EFAULT : 0;
+    return uaccess_fault_in(user_word, sizeof(*user_word), false) ? -EFAULT : 0;
 }
 
-struct key {
-    void *space;
-    uint64_t off;
-};
-
-static struct key key_of(uint32_t *uaddr, int private) {
-    struct key k;
-    vm_futex_key(curproc()->vm, (uintptr_t)uaddr, private, &k.space, &k.off);
-    return k;
+// With a spinlock held the word is only read if already mapped, as a fault then
+// could not be taken; false says to fault it in and come back.
+static bool try_read_word(uint32_t *user_word, uint32_t *value) {
+    return __uaccess_copy(value, user_word, sizeof(*value)) == 0;
 }
 
-static long wait(uint32_t *uaddr, uint32_t val, uint64_t deadline,
-                 uint32_t bitset, int private) {
-    struct key k = key_of(uaddr, private);
-    struct waiter w = {.vm = k.space, .addr = k.off, .bitset = bitset};
-    waitq_init(&w.wq);
+// Why a waiter nobody woke is up again.
+static long get_wait_error(int sleep_result, bool has_deadline) {
+    if (sleep_result == -ETIMEDOUT) {
+        return -ETIMEDOUT;
+    }
+    return has_deadline ? -EINTR : -ERESTARTSYS; // a signal
+}
+
+static struct waiter *waiters; // under sched_lock, the longest waiting first
+
+static int wake_locked(struct futex_key key, int max_count, uint32_t bitset) {
+    int woken_count = 0;
+    for (struct waiter **link = &waiters; *link && woken_count < max_count;) {
+        struct waiter *waiter = *link;
+        if (is_waiting_on(waiter, key) && (waiter->bitset & bitset)) {
+            *link = waiter->next;
+            waiter->is_woken = true;
+            waitq_wakeup_all(&waiter->wait_queue);
+            woken_count++;
+        } else {
+            link = &waiter->next;
+        }
+    }
+    return woken_count;
+}
+
+static int wake_waiters(struct futex_key key, int max_count, uint32_t bitset) {
+    uint64_t flags = spin_lock_irqsave(&sched_lock);
+    int woken_count = wake_locked(key, max_count, bitset);
+    spin_unlock_irqrestore(&sched_lock, flags);
+    return woken_count;
+}
+
+static void unlink_waiter(struct waiter *waiter) {
+    struct waiter **link = &waiters;
+    while (*link != waiter) {
+        link = &(*link)->next;
+    }
+    *link = waiter->next;
+}
+
+static long wait_on_word(uint32_t *user_word, uint32_t expected,
+                         uint64_t deadline, uint32_t bitset, bool is_private) {
+    struct waiter waiter = {.key = get_key(user_word, is_private),
+                            .bitset = bitset};
+    waitq_init(&waiter.wait_queue);
+
+    // Read the word, with the lock held
     uint64_t flags;
-    uint32_t now;
+    uint32_t value;
     while (1) {
-        long err = check(uaddr);
+        long err = fault_in_word(user_word);
         if (err) {
             return err;
         }
         flags = spin_lock_irqsave(&sched_lock);
-        if (!load_locked(uaddr, &now)) {
+        if (try_read_word(user_word, &value)) {
             break;
         }
         spin_unlock_irqrestore(&sched_lock, flags);
     }
+
+    // Changed already: no sleep
+    if (value != expected) {
+        spin_unlock_irqrestore(&sched_lock, flags);
+        return -EAGAIN;
+    }
+
+    // Sleep until woken, or until the time or a signal comes
+    append_waiter(&waiters, &waiter);
+    int result = deadline ? sleep_until(&waiter.wait_queue, deadline)
+                          : waitq_sleep_intr(&waiter.wait_queue);
     long err = 0;
-    if (now != val) {
-        err = -EAGAIN;
-    } else {
-        w.next = waiters;
-        waiters = &w;
-        int r =
-            deadline ? sleep_until(&w.wq, deadline) : waitq_sleep_intr(&w.wq);
-        if (!w.woken) {
-            for (struct waiter **pp = &waiters; *pp; pp = &(*pp)->next) {
-                if (*pp == &w) {
-                    *pp = w.next;
-                    break;
-                }
-            }
-            err = r == -ETIMEDOUT ? -ETIMEDOUT
-                  : deadline      ? -EINTR
-                                  : -ERESTARTSYS;
-        }
+    if (!waiter.is_woken) {
+        unlink_waiter(&waiter);
+        err = get_wait_error(result, deadline != 0);
     }
     spin_unlock_irqrestore(&sched_lock, flags);
     return err;
 }
 
-static long deadline_of(const void *utimeout, int absolute, int realtime,
-                        uint64_t *deadline) {
+// Wakes up to max_wake waiting on the first word, moves up to max_move of the
+// rest to the second; how many in all. With expected, only if the first word
+// has that value.
+static long requeue(uint32_t *user_word, uint32_t *user_word2, int max_wake,
+                    long max_move, const uint32_t *expected, bool is_private) {
+    if (max_move < 0 || (uintptr_t)user_word2 % sizeof(*user_word2)) {
+        return -EINVAL;
+    }
+    struct futex_key key = get_key(user_word, is_private),
+                     key2 = get_key(user_word2, is_private);
+
+    // Read the word, with the lock held
+    uint64_t flags;
+    uint32_t value;
+    while (1) {
+        long err = fault_in_word(user_word);
+        if (err) {
+            return err;
+        }
+        flags = spin_lock_irqsave(&sched_lock);
+        if (!expected || try_read_word(user_word, &value)) {
+            break;
+        }
+        spin_unlock_irqrestore(&sched_lock, flags);
+    }
+    if (expected && value != *expected) {
+        spin_unlock_irqrestore(&sched_lock, flags);
+        return -EAGAIN;
+    }
+
+    // Wake some; give others the second word
+    long count = wake_locked(key, max_wake, FUTEX_BITSET_MATCH_ANY);
+    for (struct waiter *waiter = waiters; waiter && max_move;
+         waiter = waiter->next) {
+        if (is_waiting_on(waiter, key)) {
+            waiter->key = key2;
+            max_move--;
+            count++;
+        }
+    }
+    spin_unlock_irqrestore(&sched_lock, flags);
+    return count;
+}
+
+int futex_wake(struct vmspace *vm, uintptr_t addr, int max_count) {
+    return wake_waiters((struct futex_key){vm, addr}, max_count,
+                        FUTEX_BITSET_MATCH_ANY);
+}
+
+// On the monotonic clock; 0 for none.
+static long read_deadline(const void *user_timeout, bool is_absolute,
+                          bool is_realtime, uint64_t *deadline) {
     *deadline = 0;
-    if (!utimeout) {
+    if (!user_timeout) {
         return 0;
     }
-    struct k_timespec ts;
-    if (copy_from_user(&ts, utimeout, sizeof(ts)) != 0) {
-        return -EFAULT;
+    int64_t time_left;
+    int err = copy_timespec_in(user_timeout, &time_left);
+    if (err) {
+        return err;
     }
-    int64_t ns =
-        ts.sec > INT64_MAX / NSEC - 1 ? INT64_MAX / 2 : ts.sec * NSEC + ts.nsec;
-    int64_t now = realtime ? time_get_real() : (int64_t)time_get_mono();
-    int64_t rel = absolute ? ns - now : ns;
-    if (rel <= 0) {
-        *deadline = 1;
+    if (is_absolute) {
+        time_left -= is_realtime ? time_get_real() : (int64_t)time_get_mono();
+    }
+    if (time_left <= 0) {
+        *deadline = 1; // already passed: one look, then ETIMEDOUT
         return 0;
     }
-    *deadline = time_get_mono() + (uint64_t)rel;
+    *deadline = time_get_mono() + (uint64_t)time_left;
     return 0;
 }
 
-long sys_futex(uint32_t *uaddr, long op, uint32_t val, const void *utimeout,
-               uint32_t *uaddr2, uint32_t val3) {
-    int cmd = (int)(op & ~(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME));
-    int rt = (op & FUTEX_CLOCK_REALTIME) != 0;
-    int priv = (op & FUTEX_PRIVATE_FLAG) != 0;
-    uint64_t deadline;
-    long err;
+long sys_futex(uint32_t *user_word, long op, uint32_t value,
+               const void *user_timeout, uint32_t *user_word2,
+               uint32_t value3) {
+    // Take the operation apart
+    int command = op & ~(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
+    bool is_realtime = (op & FUTEX_CLOCK_REALTIME) != 0;
+    bool is_private = (op & FUTEX_PRIVATE_FLAG) != 0;
+    if (is_realtime && command != FUTEX_WAIT_BITSET) {
+        return -ENOSYS; // as Linux, only there
+    }
 
-    if (rt && cmd != FUTEX_WAIT_BITSET) {
-        return -ENOSYS;
+    // The last argument is a bitset for some, which may not be empty
+    uint32_t bitset = FUTEX_BITSET_MATCH_ANY;
+    if (command == FUTEX_WAIT_BITSET || command == FUTEX_WAKE_BITSET) {
+        bitset = value3;
+        if (!bitset) {
+            return -EINVAL;
+        }
     }
-    switch (cmd) {
+
+    // Do it
+    int max_wake = value > INT32_MAX ? INT32_MAX : value;
+    switch (command) {
     case FUTEX_WAIT:
-        val3 = FUTEX_BITSET_MATCH_ANY;
-        [[fallthrough]];
-    case FUTEX_WAIT_BITSET:
-        if (!val3) {
-            return -EINVAL;
-        }
-        if ((err = deadline_of(utimeout, cmd == FUTEX_WAIT_BITSET, rt,
-                               &deadline)) != 0) {
-            return err;
-        }
-        return wait(uaddr, val, deadline, val3, priv);
-    case FUTEX_WAKE:
-        val3 = FUTEX_BITSET_MATCH_ANY;
-        [[fallthrough]];
-    case FUTEX_WAKE_BITSET: {
-        if (!val3) {
-            return -EINVAL;
-        }
-        struct key k = key_of(uaddr, priv);
-        uint64_t flags = spin_lock_irqsave(&sched_lock);
-        int n = wake_locked(k.space, k.off,
-                            (int)(val > INT32_MAX ? INT32_MAX : val), val3);
-        spin_unlock_irqrestore(&sched_lock, flags);
-        return n;
+    case FUTEX_WAIT_BITSET: {
+        uint64_t deadline;
+        bool is_absolute = command == FUTEX_WAIT_BITSET;
+        long err =
+            read_deadline(user_timeout, is_absolute, is_realtime, &deadline);
+        return err ? err
+                   : wait_on_word(user_word, value, deadline, bitset,
+                                  is_private);
     }
+    case FUTEX_WAKE:
+    case FUTEX_WAKE_BITSET:
+        return wake_waiters(get_key(user_word, is_private), max_wake, bitset);
     case FUTEX_REQUEUE:
     case FUTEX_CMP_REQUEUE: {
-        long move = (long)(uintptr_t)utimeout;
-        uint32_t now = val3;
-        uint64_t flags;
-        if (move < 0 || ((uintptr_t)uaddr2 & 3)) {
-            return -EINVAL;
-        }
-        struct key k1 = key_of(uaddr, priv);
-        struct key k2 = key_of(uaddr2, priv);
-        while (1) {
-            if ((err = check(uaddr)) != 0) {
-                return err;
-            }
-            flags = spin_lock_irqsave(&sched_lock);
-            if (cmd == FUTEX_REQUEUE || !load_locked(uaddr, &now)) {
-                break;
-            }
-            spin_unlock_irqrestore(&sched_lock, flags);
-        }
-        err = 0;
-        if (now != val3) {
-            err = -EAGAIN;
-        }
-        if (!err) {
-            int n = wake_locked(k1.space, k1.off,
-                                (int)(val > INT32_MAX ? INT32_MAX : val),
-                                FUTEX_BITSET_MATCH_ANY);
-            for (struct waiter *w = waiters; w && move; w = w->next) {
-                if (w->vm == k1.space && w->addr == k1.off) {
-                    w->vm = k2.space;
-                    w->addr = k2.off;
-                    move--;
-                    n++;
-                }
-            }
-            err = n;
-        }
-        spin_unlock_irqrestore(&sched_lock, flags);
-        return err;
+        long max_move = (uintptr_t)user_timeout; // a count here
+        const uint32_t *expected =
+            command == FUTEX_CMP_REQUEUE ? &value3 : nullptr;
+        return requeue(user_word, user_word2, max_wake, max_move, expected,
+                       is_private);
     }
     default:
-        return -ENOSYS;
+        return -ENOSYS; // no priority inheritance, no WAKE_OP
     }
 }
 
-/*
- * robust lists
- */
+// --- robust lists ------------------------------------------------------------
+//
+// A thread that ends holding robust mutexes has them marked OWNER_DIED, and
+// a waiter woken, whether it called pthread_exit or its process was killed.
+// One it had let go of, but not yet woken a waiter for, gets that wakeup.
 
-#define FUTEX_WAITERS    0x8000'0000U
-#define FUTEX_OWNER_DIED 0x4000'0000U
-#define FUTEX_TID_MASK   0x3fff'ffffU
-#define ROBUST_LIMIT     2048
+#define FUTEX_WAITERS    0x8000'0000u
+#define FUTEX_OWNER_DIED 0x4000'0000u
+#define FUTEX_TID_MASK   0x3fff'ffffu
+#define MAX_ROBUST_COUNT 2048 // entries walked, in case the list loops
 
 struct robust_head {
-    uintptr_t list;
-    long offset;
-    uintptr_t pending;
+    uintptr_t list;    // the first entry; the list comes back to &head->list
+    long offset;       // from an entry to its futex word
+    uintptr_t pending; // the entry being taken or let go
 };
 
-static void robust_one(uintptr_t word, int tid) {
-    uint32_t w, nw;
-    if ((word & 3) || uaccess_prepare((void *)word, 4, 1) != 0) {
+static void release_robust_word(uintptr_t word, int tid, bool is_pending) {
+    // Check the word is one we may touch
+    uint32_t value, new_value;
+    if (word % sizeof(value) ||
+        uaccess_fault_in((void *)word, sizeof(value), true) != 0) {
         return;
     }
+
+    // Still ours: set OWNER_DIED, keep WAITERS
     uint64_t flags = spin_lock_irqsave(&sched_lock);
-    int mine = __uaccess_copy(&w, (void *)word, 4) == 0 &&
-               (w & FUTEX_TID_MASK) == (uint32_t)tid;
-    if (mine) {
-        nw = (w & FUTEX_WAITERS) | FUTEX_OWNER_DIED;
-        mine = __uaccess_copy((void *)word, &nw, 4) == 0;
+    bool is_ok = __uaccess_copy(&value, (void *)word, sizeof(value)) == 0;
+    bool is_ours = is_ok && (value & FUTEX_TID_MASK) == (uint32_t)tid;
+    if (is_ours) {
+        new_value = (value & FUTEX_WAITERS) | FUTEX_OWNER_DIED;
+        is_ok =
+            __uaccess_copy((void *)word, &new_value, sizeof(new_value)) == 0;
     }
     spin_unlock_irqrestore(&sched_lock, flags);
-    if (mine && (w & FUTEX_WAITERS)) {
-        struct key k = key_of((uint32_t *)word, 0);
-        flags = spin_lock_irqsave(&sched_lock);
-        wake_locked(k.space, k.off, 1, FUTEX_BITSET_MATCH_ANY);
-        spin_unlock_irqrestore(&sched_lock, flags);
+    if (!is_ok) {
+        return;
+    }
+
+    // Wake one waiter
+    bool has_waiters = is_ours && (value & FUTEX_WAITERS);
+    // and it died before its own FUTEX_WAKE
+    bool was_let_go = is_pending && value == 0;
+    if (has_waiters || was_let_go) {
+        wake_waiters(get_key((uint32_t *)word, false), 1,
+                     FUTEX_BITSET_MATCH_ANY);
     }
 }
 
-void futex_exit_robust(struct thread *t) {
-    struct robust_head h;
-    uintptr_t head = t->robust_list;
-    if (!head || copy_from_user(&h, (void *)head, sizeof(h)) != 0) {
+void futex_exit_robust(struct thread *thread) {
+    // Read the list's head from the user
+    struct robust_head head;
+    uintptr_t head_addr = thread->robust_list;
+    if (!head_addr ||
+        copy_from_user(&head, (void *)head_addr, sizeof(head)) != 0) {
         return;
     }
-    uintptr_t e = h.list;
-    for (int n = 0; e && e != head && n < ROBUST_LIMIT; n++) {
+
+    // Walk each mutex still held
+    uintptr_t entry = head.list;
+    for (int i = 0; entry && entry != head_addr && i < MAX_ROBUST_COUNT; i++) {
         uintptr_t next;
-        if (copy_from_user(&next, (void *)e, sizeof(next)) != 0) {
+        if (copy_from_user(&next, (void *)entry, sizeof(next)) != 0) {
             break;
         }
-        if (e != h.pending) {
-            robust_one(e + (uintptr_t)h.offset, t->utid);
+        if (entry != head.pending) {
+            release_robust_word(entry + (uintptr_t)head.offset,
+                                thread->user_tid, false);
         }
-        e = next;
+        entry = next;
     }
-    if (h.pending) {
-        robust_one(h.pending + (uintptr_t)h.offset, t->utid);
+
+    // And the one being taken or let go
+    if (head.pending) {
+        release_robust_word(head.pending + (uintptr_t)head.offset,
+                            thread->user_tid, true);
     }
+}
+
+long sys_get_robust_list(long tid, uintptr_t *user_head, size_t *user_len) {
+    // Find the thread
+    uint64_t flags = spin_lock_irqsave(&sched_lock);
+    struct thread *thread = tid ? proc_find_thread_locked(tid) : curthread;
+    uintptr_t head = thread ? thread->robust_list : 0;
+    bool is_ours = thread && thread->proc == curproc();
+    spin_unlock_irqrestore(&sched_lock, flags);
+    if (!thread) {
+        return -ESRCH;
+    }
+    if (!is_ours) {
+        return -EPERM;
+    }
+
+    // Copy the answer out
+    size_t len = sizeof(struct robust_head);
+    if (copy_to_user(user_head, &head, sizeof(head)) != 0 ||
+        copy_to_user(user_len, &len, sizeof(len)) != 0) {
+        return -EFAULT;
+    }
+    return 0;
+}
+
+long sys_set_robust_list(uintptr_t head, size_t len) {
+    if (len != sizeof(struct robust_head)) {
+        return -EINVAL; // the one layout there is
+    }
+    curthread->robust_list = head;
+    return 0;
 }

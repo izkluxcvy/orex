@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 struct vmspace;
@@ -12,10 +13,13 @@ struct vmspace;
 #define FUTEX_WAKE_BITSET      10
 #define FUTEX_PRIVATE_FLAG     128
 #define FUTEX_CLOCK_REALTIME   256
-#define FUTEX_BITSET_MATCH_ANY 0xffffffffU
+#define FUTEX_BITSET_MATCH_ANY 0xffffffffu
 
-int futex_wake(struct vmspace *vm, uintptr_t addr, int n);
+// Wakes up to max_count waiting on addr in vm; how many were.
+int futex_wake(struct vmspace *vm, uintptr_t addr, int max_count);
 struct thread;
-void futex_exit_robust(struct thread *t);
-long sys_futex(uint32_t *uaddr, long op, uint32_t val, const void *utimeout,
-               uint32_t *uaddr2, uint32_t val3);
+void futex_exit_robust(struct thread *thread); // its robust list, at its exit
+long sys_futex(uint32_t *user_word, long op, uint32_t value,
+               const void *user_timeout, uint32_t *user_word2, uint32_t value3);
+long sys_set_robust_list(uintptr_t head, size_t len);
+long sys_get_robust_list(long tid, uintptr_t *user_head, size_t *user_len);

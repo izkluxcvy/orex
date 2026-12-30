@@ -17,55 +17,57 @@ static struct spinlock zombie_lock = {.name = "zombie"};
 static struct thread *zombies;
 static tid_t next_tid = 1;
 
-static void set_name(struct thread *t, const char *name) {
+static void set_name(struct thread *thread, const char *name) {
     size_t i = 0;
     for (; name[i] != '\0' && i < THREAD_NAME_MAX - 1; i++) {
-        t->name[i] = name[i];
+        thread->name[i] = name[i];
     }
-    t->name[i] = '\0';
+    thread->name[i] = '\0';
 }
 
 static void thread_start() {
     sched_unlock_new_thread();
 
-    struct thread *t = curthread;
-    thread_exit(t->entry(t->arg));
+    struct thread *thread = curthread;
+    thread_exit(thread->entry(thread->arg));
 }
 
 struct thread *thread_alloc(const char *name, thread_entry_t entry, void *arg,
                             int policy, int priority) {
-    struct thread *t = kmalloc(sizeof(*t));
-    if (!t) {
+    struct thread *thread = kmalloc(sizeof(*thread));
+    if (!thread) {
         return nullptr;
     }
-    memset(t, 0, sizeof(*t));
+    memset(thread, 0, sizeof(*thread));
 
-    uint64_t idflags = spin_lock_irqsave(&zombie_lock);
-    t->tid = next_tid++;
-    spin_unlock_irqrestore(&zombie_lock, idflags);
+    uint64_t flags = spin_lock_irqsave(&zombie_lock);
+    thread->tid = next_tid++;
+    spin_unlock_irqrestore(&zombie_lock, flags);
 
-    t->state = THREAD_BLOCKED;
-    t->policy = policy;
-    t->priority = priority;
-    t->base_priority = priority;
-    t->slice = SCHED_QUANTUM;
-    t->entry = entry;
-    t->arg = arg;
-    set_name(t, name);
+    thread->state = THREAD_BLOCKED; // not runnable until a caller says so
+    thread->policy = policy;
+    thread->priority = priority;
+    thread->base_priority = priority;
+    thread->slice = SCHED_QUANTUM;
+    thread->entry = entry;
+    thread->arg = arg;
+    set_name(thread, name);
+    waitq_init(&thread->joiners);
 
     if (!entry) {
-        return t;
+        return thread;
     }
 
-    t->stack_size = THREAD_STACK_SIZE;
-    t->stack = kmalloc(t->stack_size);
-    if (!t->stack) {
-        kfree(t);
+    thread->stack_size = THREAD_STACK_SIZE;
+    thread->stack = kmalloc(thread->stack_size);
+    if (!thread->stack) {
+        kfree(thread);
         return nullptr;
     }
 
-    t->rsp = context_setup((uint8_t *)t->stack + t->stack_size, thread_start);
-    return t;
+    thread->rsp = context_init((uint8_t *)thread->stack + thread->stack_size,
+                               thread_start);
+    return thread;
 }
 
 struct thread *thread_create(const char *name, thread_entry_t entry, void *arg,
@@ -75,33 +77,35 @@ struct thread *thread_create(const char *name, thread_entry_t entry, void *arg,
         return nullptr;
     }
 
-    struct thread *t = thread_alloc(name, entry, arg, policy, priority);
-    if (!t) {
+    struct thread *thread = thread_alloc(name, entry, arg, policy, priority);
+    if (!thread) {
         return nullptr;
     }
 
     uint64_t flags = spin_lock_irqsave(&sched_lock);
-    sched_enqueue(t);
+    sched_enqueue(thread);
     spin_unlock_irqrestore(&sched_lock, flags);
 
-    return t;
+    return thread;
 }
 
 void thread_yield() {
     uint64_t flags = spin_lock_irqsave(&sched_lock);
+    curthread->slice = 0; // to the tail of its queue
     schedule();
     spin_unlock_irqrestore(&sched_lock, flags);
 }
 
-static void make_reapable(struct thread *t) {
+// Caller holds sched_lock.
+static void add_zombie(struct thread *thread) {
     uint64_t flags = spin_lock_irqsave(&zombie_lock);
-    t->next = zombies;
-    zombies = t;
+    thread->next = zombies;
+    zombies = thread;
     spin_unlock_irqrestore(&zombie_lock, flags);
 }
 
 void thread_exit(void *retval) {
-    spin_lock_irqsave(&sched_lock);
+    spin_lock_irqsave(&sched_lock); // handed to the next thread
     thread_exit_locked(retval);
 }
 
@@ -109,7 +113,7 @@ void thread_exit_locked(void *retval) {
     curthread->retval = retval;
     curthread->state = THREAD_ZOMBIE;
     if (curthread->detached) {
-        make_reapable(curthread);
+        add_zombie(curthread);
     } else {
         waitq_wakeup_all(&curthread->joiners);
     }
@@ -119,40 +123,44 @@ void thread_exit_locked(void *retval) {
     panic("thread: exited thread was rescheduled");
 }
 
-int thread_join(struct thread *t, void **retval) {
-    if (t == curthread) {
+int thread_join(struct thread *thread, void **retval) {
+    if (thread == curthread) {
         return -1;
     }
 
     uint64_t flags = spin_lock_irqsave(&sched_lock);
 
-    if (t->detached || t->joiners.head) {
+    // A second joiner would find thread already freed; POSIX leaves that
+    // undefined, so only the first is honored.
+    if (thread->detached || thread->joiners.head) {
         spin_unlock_irqrestore(&sched_lock, flags);
         return -1;
     }
 
-    while (t->state != THREAD_ZOMBIE) {
-        waitq_sleep(&t->joiners);
+    // Wait for it to end
+    while (thread->state != THREAD_ZOMBIE) {
+        waitq_sleep(&thread->joiners);
     }
     if (retval) {
-        *retval = t->retval;
+        *retval = thread->retval;
     }
-    make_reapable(t);
+    add_zombie(thread);
 
     spin_unlock_irqrestore(&sched_lock, flags);
 
+    // Free it
     thread_reap();
     return 0;
 }
 
-int thread_detach(struct thread *t) {
+int thread_detach(struct thread *thread) {
     uint64_t flags = spin_lock_irqsave(&sched_lock);
 
-    int ok = !t->detached;
+    bool ok = !thread->detached;
     if (ok) {
-        t->detached = 1;
-        if (t->state == THREAD_ZOMBIE) {
-            make_reapable(t);
+        thread->detached = true;
+        if (thread->state == THREAD_ZOMBIE) {
+            add_zombie(thread);
         }
     }
 
@@ -160,25 +168,29 @@ int thread_detach(struct thread *t) {
     return ok ? 0 : -1;
 }
 
-void thread_free(struct thread *t) {
-    kfree(t->stack);
-    kfree(t);
+// One that never ran.
+void thread_free(struct thread *thread) {
+    kfree(thread->stack);
+    kfree(thread);
 }
 
+// Take one of the threads that exited off the list; nullptr if there is none.
+static struct thread *take_zombie() {
+    uint64_t flags = spin_lock_irqsave(&zombie_lock);
+    struct thread *zombie = zombies;
+    if (zombie) {
+        zombies = zombie->next;
+    }
+    spin_unlock_irqrestore(&zombie_lock, flags);
+    return zombie;
+}
+
+// The stacks and records of those that exited, which they could not free
+// themselves.
 void thread_reap() {
-    while (1) {
-        uint64_t flags = spin_lock_irqsave(&zombie_lock);
-        struct thread *t = zombies;
-        if (t) {
-            zombies = t->next;
-        }
-        spin_unlock_irqrestore(&zombie_lock, flags);
-
-        if (!t) {
-            return;
-        }
-
-        kfree(t->stack);
-        kfree(t);
+    struct thread *zombie;
+    while ((zombie = take_zombie())) {
+        kfree(zombie->stack);
+        kfree(zombie);
     }
 }

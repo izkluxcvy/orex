@@ -19,453 +19,752 @@
 #include "../mm/pmm.h"
 #include "pmap.h"
 
-#define MAX_DEVS 32
+#define MAX_DEVICES 32
 
-static struct blkdev *devs[MAX_DEVS];
-static int            ndevs;
+static struct blkdev *devices[MAX_DEVICES];
+static int device_count;
 
 void blk_register(struct blkdev *dev) {
-    if (ndevs < MAX_DEVS) {
-        devs[ndevs++] = dev;
+    if (device_count < MAX_DEVICES) {
+        devices[device_count++] = dev;
     }
 }
 
-struct blkdev *blk_at(int index) {
-    return index >= 0 && index < ndevs ? devs[index] : nullptr;
+struct blkdev *blk_get_device(uint64_t index) {
+    return index < (uint64_t)device_count ? devices[index] : nullptr;
 }
 
-struct blkdev *blk_find(const char *name) {
-    for (int i = 0; i < ndevs; i++) {
-        const char *a = devs[i]->name, *b = name;
-        while (*a && *a == *b) {
-            a++, b++;
+struct blkdev *blk_find_device(const char *name) {
+    for (int i = 0; i < device_count; i++) {
+        const char *known = devices[i]->name, *wanted = name;
+        while (*known && *known == *wanted) {
+            known++, wanted++;
         }
-        if (*a == *b) {
-            return devs[i];
+        if (*known == *wanted) {
+            return devices[i];
         }
     }
     return nullptr;
 }
 
-struct part {
-    struct blkdev  dev;
-    struct blkdev *whole;
-    uint64_t       start;
-    char           name[16];
+// GPT: each partition a device of its own, named for the disk and its number,
+// as vda3.
+struct partition {
+    struct blkdev dev;
+    struct blkdev *disk;
+    uint64_t first_lba;
+    char name[16];
 };
 
-static int part_read(struct blkdev *d, uint64_t lba, uint32_t n, void *buf) {
-    struct part *p = d->priv;
-    return lba + n > d->sectors
+static int partition_read(struct blkdev *dev, uint64_t lba, uint32_t count,
+                          void *buf) {
+    struct partition *partition = dev->priv;
+    struct blkdev *disk = partition->disk;
+    return lba + count > dev->sectors
                ? -EIO
-               : p->whole->read(p->whole, p->start + lba, n, buf);
+               : disk->read(disk, partition->first_lba + lba, count, buf);
 }
 
-static int part_write(struct blkdev *d, uint64_t lba, uint32_t n,
-                      const void *buf) {
-    struct part *p = d->priv;
-    return lba + n > d->sectors
+static int partition_write(struct blkdev *dev, uint64_t lba, uint32_t count,
+                           const void *buf) {
+    struct partition *partition = dev->priv;
+    struct blkdev *disk = partition->disk;
+    return lba + count > dev->sectors
                ? -EIO
-               : p->whole->write(p->whole, p->start + lba, n, buf);
+               : disk->write(disk, partition->first_lba + lba, count, buf);
 }
 
-#define GPT_SIG 0x5452415020494645ULL // "EFI PART"
+#define GPT_SIGNATURE   0x5452415020494645ULL // "EFI PART"
+#define MAX_GPT_ENTRIES 256
 
-static void scan_gpt(struct blkdev *disk) {
-    uint8_t *sec = kmalloc(512);
-    if (!sec || disk->read(disk, 1, 1, sec) != 0) {
-        kfree(sec);
-        return;
+struct gpt_header {
+    uint64_t signature;
+    uint32_t revision, header_size, header_crc, reserved;
+    uint64_t my_lba, alternate_lba, first_usable_lba, last_usable_lba;
+    uint8_t disk_guid[16];
+    uint64_t entries_lba;
+    uint32_t entry_count, entry_size, entries_crc;
+};
+
+struct gpt_entry {
+    uint8_t type_guid[16]; // all zero: not in use
+    uint8_t unique_guid[16];
+    uint64_t first_lba, last_lba, attributes;
+    uint16_t name[36];
+};
+
+static bool is_header_ok(const struct gpt_header *header) {
+    return header->signature == GPT_SIGNATURE &&
+           header->entry_size >= sizeof(struct gpt_entry) &&
+           SECTOR_SIZE % header->entry_size == 0 &&
+           header->entry_count <= MAX_GPT_ENTRIES;
+}
+
+static bool is_entry_used(const struct gpt_entry *entry,
+                          const struct blkdev *disk) {
+    bool has_type = false;
+    for (int i = 0; i < 16; i++) {
+        has_type |= entry->type_guid[i] != 0;
     }
-    uint64_t sig, table;
-    uint32_t count, size;
-    memcpy(&sig, sec, 8);
-    memcpy(&table, sec + 72, 8);
-    memcpy(&count, sec + 80, 4);
-    memcpy(&size, sec + 84, 4);
-    if (sig != GPT_SIG || size < 128 || size > 512 || count > 256) {
-        kfree(sec);
-        return;
+    return has_type && entry->first_lba <= entry->last_lba &&
+           entry->last_lba < disk->sectors;
+}
+
+// The disk's name, then the number: at most three digits.
+static void name_partition(struct partition *partition, unsigned number) {
+    unsigned len = 0;
+    for (const char *c = partition->disk->name;
+         *c && len < sizeof partition->name - 4; c++) {
+        partition->name[len++] = *c;
     }
-    int found = 0;
-    for (uint32_t i = 0; i < count; i++) {
-        uint64_t off = (uint64_t)i * size;
-        if (off % 512 == 0 &&
-            disk->read(disk, table + off / 512, 1, sec) != 0) {
+    if (number >= 100) {
+        partition->name[len++] = '0' + number / 100;
+    }
+    if (number >= 10) {
+        partition->name[len++] = '0' + number / 10 % 10;
+    }
+    partition->name[len++] = '0' + number % 10;
+    partition->name[len] = 0;
+}
+
+static bool add_partition(struct blkdev *disk, unsigned number,
+                          const struct gpt_entry *entry) {
+    struct partition *partition = kmalloc(sizeof(*partition));
+    if (!partition) {
+        return false;
+    }
+    *partition =
+        (struct partition){.disk = disk, .first_lba = entry->first_lba};
+    name_partition(partition, number);
+    partition->dev =
+        (struct blkdev){.name = partition->name,
+                        .sectors = entry->last_lba - entry->first_lba + 1,
+                        .read = partition_read,
+                        .write = partition_write,
+                        .priv = partition,
+                        .parent_disk = disk};
+    blk_register(&partition->dev);
+    return true;
+}
+
+// Registers each used entry of the disk's table; how many. sector is room to
+// read into.
+static int scan_gpt_with(struct blkdev *disk, uint8_t *sector) {
+    // Read the header
+    if (disk->read(disk, 1, 1, sector) != 0) {
+        return 0;
+    }
+    struct gpt_header header;
+    memcpy(&header, sector, sizeof header); // sector is read over below
+    if (!is_header_ok(&header)) {
+        return 0;
+    }
+
+    // Go through the table, a sector of entries at a time
+    int found_count = 0;
+    uint32_t entries_per_sector = SECTOR_SIZE / header.entry_size;
+    for (uint32_t i = 0; i < header.entry_count && device_count < MAX_DEVICES;
+         i++) {
+        uint32_t index = i % entries_per_sector;
+        if (index == 0 &&
+            disk->read(disk, header.entries_lba + i / entries_per_sector, 1,
+                       sector) != 0) {
             break;
         }
-        const uint8_t *e = sec + off % 512;
-        uint64_t       first, last;
-        memcpy(&first, e + 32, 8);
-        memcpy(&last, e + 40, 8);
-        int used = 0;
-        for (int k = 0; k < 16; k++) {
-            used |= e[k];
-        }
-        if (!used || last < first || last >= disk->sectors ||
-            ndevs == MAX_DEVS) {
+        const struct gpt_entry *entry =
+            (const struct gpt_entry *)(sector + index * header.entry_size);
+        if (!is_entry_used(entry, disk)) {
             continue;
         }
-        struct part *p = kmalloc(sizeof(*p));
-        if (!p) {
+        if (!add_partition(disk, i + 1, entry)) {
             break;
         }
-        *p         = (struct part){.whole = disk, .start = first};
-        unsigned n = 0;
-        for (const char *c = disk->name; *c && n < sizeof(p->name) - 4; c++) {
-            p->name[n++] = *c;
-        }
-        if (i + 1 >= 10) {
-            p->name[n++] = (char)('0' + (i + 1) / 10);
-        }
-        p->name[n++] = (char)('0' + (i + 1) % 10);
-        p->name[n]   = '\0';
-        p->dev       = (struct blkdev){.name    = p->name,
-                                       .sectors = last - first + 1,
-                                       .read    = part_read,
-                                       .write   = part_write,
-                                       .priv    = p,
-                                       .whole   = disk};
-        blk_register(&p->dev);
-        found++;
+        found_count++;
     }
-    if (found) {
-        printf("blk: %s: %d GPT partitions found\n", disk->name, found);
-    }
-    kfree(sec);
+    return found_count;
 }
 
+static void scan_gpt(struct blkdev *disk) {
+    uint8_t *sector = kmalloc(SECTOR_SIZE);
+    if (!sector) {
+        return;
+    }
+    int found_count = scan_gpt_with(disk, sector);
+    if (found_count) {
+        printf("blk: %s: %d GPT partitions found\n", disk->name, found_count);
+    }
+    kfree(sector);
+}
+
+// The disk's partitions read again, as BLKRRPART asks: none of them may be
+// mounted. The old ones stay allocated, for files still open on them, but are
+// no longer found.
 int blk_rescan(struct blkdev *disk) {
-    if (disk->whole) {
+    // Refuse a partition, and a disk with one mounted
+    if (disk->parent_disk) {
         return -EINVAL;
     }
-    for (int i = 0; i < ndevs; i++) {
-        if (devs[i]->whole == disk && vfs_blk_mounted(devs[i])) {
+    for (int i = 0; i < device_count; i++) {
+        if (devices[i]->parent_disk == disk && vfs_is_blk_mounted(devices[i])) {
             return -EBUSY;
         }
     }
-    int n = 0;
-    for (int i = 0; i < ndevs; i++) {
-        if (devs[i]->whole != disk) {
-            devs[n++] = devs[i];
+
+    // Take its partitions off the list, the rest moving up
+    int kept_count = 0;
+    for (int i = 0; i < device_count; i++) {
+        if (devices[i]->parent_disk != disk) {
+            devices[kept_count++] = devices[i];
         }
     }
-    ndevs = n;
+    device_count = kept_count;
+
+    // Read the table as the disk has it now
     blk_invalidate(disk);
     scan_gpt(disk);
     return 0;
 }
 
 void blk_scan_partitions() {
-    int n = ndevs;
-    for (int i = 0; i < n; i++) {
-        if (!devs[i]->whole) {
-            scan_gpt(devs[i]);
+    int disk_count = device_count; // the partitions found are added after these
+    for (int i = 0; i < disk_count; i++) {
+        if (!devices[i]->parent_disk) {
+            scan_gpt(devices[i]);
         }
     }
 }
 
-#define HASH 4096
+// The block cache: a hash table for finding, a list from newest to oldest for
+// choosing what goes. It grows to a quarter of memory, but not while free pages
+// run short.
+#define BUCKET_COUNT 4096
 
-static struct mutex bcache_lock;
-static struct buf  *hash[HASH];
-static struct buf  *newest, *oldest;
-static size_t       nbuf, cache_bytes;
+static struct mutex cache_lock; // all-zero is an unlocked mutex
+static struct buf *buckets[BUCKET_COUNT];
+static struct buf *newest, *oldest;
+static size_t buf_count, cache_size, dirty_count; // the size in bytes
+// the changed ones, in the order they were
+static struct buf *dirty_newest, *dirty_oldest;
+static struct mutex sync_lock; // one writer of them at a time
+// a read is done: whoever waits for it looks again
+static struct cond read_done;
 
-size_t blk_cache_bytes() { return cache_bytes; }
+size_t blk_get_cache_size() { return cache_size; }
 
-static unsigned hash_of(struct blkdev *dev, uint64_t block) {
-    return (unsigned)((block * 0x9e3779b97f4a7c15ULL ^ (uintptr_t)dev) >> 40) %
-           HASH;
+static struct buf **get_bucket(struct blkdev *dev, uint64_t block) {
+    uint64_t hash = block * 0x9e3779b97f4a7c15ull ^ (uintptr_t)dev;
+    return &buckets[(hash >> 40) % BUCKET_COUNT];
 }
 
-static void lru_unlink(struct buf *b) {
-    *(b->newer ? &b->newer->older : &newest) = b->older;
-    *(b->older ? &b->older->newer : &oldest) = b->newer;
+static void lru_remove(struct buf *buf) {
+    *(buf->newer ? &buf->newer->older : &newest) = buf->older;
+    *(buf->older ? &buf->older->newer : &oldest) = buf->newer;
 }
 
-static void lru_push(struct buf *b) {
-    b->newer                             = nullptr;
-    b->older                             = newest;
-    *(newest ? &newest->newer : &oldest) = b;
-    newest                               = b;
+static void lru_add(struct buf *buf) {
+    buf->newer = nullptr;
+    buf->older = newest;
+    *(newest ? &newest->newer : &oldest) = buf;
+    newest = buf;
 }
 
-static void hash_unlink(struct buf *b) {
-    for (struct buf **pp = &hash[hash_of(b->dev, b->block)]; *pp;
-         pp              = &(*pp)->hnext) {
-        if (*pp == b) {
-            *pp = b->hnext;
-            return;
-        }
+static void bucket_remove(struct buf *buf) {
+    struct buf **link = get_bucket(buf->dev, buf->block);
+    while (*link != buf) {
+        link = &(*link)->hash_next;
     }
+    *link = buf->hash_next;
 }
 
-static uint8_t *data_alloc(size_t size) {
-    if (size == PAGE_SIZE) {
-        uintptr_t pa = pmm_alloc_page();
-        return pa ? phys_to_virt(pa) : nullptr;
-    }
-    return kmalloc(size);
+// Into the hash table and the list, as the newest; and out of both. Under
+// cache_lock.
+static void add_to_cache(struct buf *buf) {
+    struct buf **bucket = get_bucket(buf->dev, buf->block);
+    buf->hash_next = *bucket;
+    *bucket = buf;
+    lru_add(buf);
+    buf_count++;
+    cache_size += buf->size;
 }
 
-static void data_free(uint8_t *p, size_t size) {
-    size == PAGE_SIZE ? pmm_free_page((uintptr_t)p - DMAP_BASE) : kfree(p);
+static void remove_from_cache(struct buf *buf) {
+    lru_remove(buf);
+    bucket_remove(buf);
+    buf_count--;
+    cache_size -= buf->size;
 }
 
-static int may_grow() {
-    size_t total = pmm_total_pages();
-    return nbuf < total / 4 && pmm_free_pages() > total / 8;
-}
-
-static int write_out(struct buf *b) {
-    uint32_t per = (uint32_t)(b->size / SECTOR_SIZE);
-
-    // Clear first: a bwrite() during the write must stay marked
-    b->dirty = 0;
-    int err  = b->dev->write(b->dev, b->block * per, per, b->data);
-    if (err) {
-        b->dirty = 1;
-    }
-    return err;
-}
-
-static struct buf *take_victim() {
-    for (struct buf *b = oldest; b; b = b->newer) {
-        if (b->refs == 0) {
-            if (b->dirty && write_out(b) != 0) {
-                printf("blk: %s: block %lu lost, cannot write it\n",
-                       b->dev->name, (unsigned long)b->block);
-            }
-            lru_unlink(b);
-            hash_unlink(b);
-            nbuf--;
-            cache_bytes -= b->size;
-            return b;
+static struct buf *find_buf(struct blkdev *dev, uint64_t block, size_t size) {
+    for (struct buf *buf = *get_bucket(dev, block); buf; buf = buf->hash_next) {
+        if (buf->dev == dev && buf->block == block && buf->size == size) {
+            return buf;
         }
     }
     return nullptr;
 }
 
-static int get(struct blkdev *dev, uint64_t block, size_t size, int fill,
-               struct buf **out) {
+// Under cache_lock: changed now, at the end of the dirty list if it was clean.
+static void mark_dirty(struct buf *buf) {
+    if (buf->dirty) {
+        return;
+    }
+    buf->dirty = true;
+    buf->dirty_since = time_get_mono();
+    buf->dirty_next = nullptr;
+    buf->dirty_prev = dirty_newest;
+    *(dirty_newest ? &dirty_newest->dirty_next : &dirty_oldest) = buf;
+    dirty_newest = buf;
+    dirty_count++;
+}
+
+static void mark_clean(struct buf *buf) {
+    if (!buf->dirty) {
+        return;
+    }
+    buf->dirty = false;
+    *(buf->dirty_next ? &buf->dirty_next->dirty_prev : &dirty_newest) =
+        buf->dirty_prev;
+    *(buf->dirty_prev ? &buf->dirty_prev->dirty_next : &dirty_oldest) =
+        buf->dirty_next;
+    dirty_count--;
+}
+
+// A page's worth from the page allocator, anything else from the heap.
+static uint8_t *alloc_data(size_t size) {
+    if (size == PAGE_SIZE) {
+        uintptr_t paddr = pmm_alloc_page();
+        return paddr ? phys_to_virt(paddr) : nullptr;
+    }
+    return kmalloc(size);
+}
+
+static void free_buf(struct buf *buf) {
+    if (buf->size == PAGE_SIZE) {
+        pmm_free_page((uintptr_t)buf->data - DMAP_BASE);
+    } else {
+        kfree(buf->data);
+    }
+    kfree(buf);
+}
+
+static bool can_grow() {
+    size_t total = pmm_count_total_pages();
+    return buf_count < total / 4 && pmm_count_free_pages() > total / 8;
+}
+
+static uint32_t count_sectors(const struct buf *buf) {
+    return buf->size / SECTOR_SIZE;
+}
+static uint64_t get_lba(const struct buf *buf) {
+    return buf->block * count_sectors(buf);
+}
+
+static int write_data(struct buf *buf) {
+    return buf->dev->write(buf->dev, get_lba(buf), count_sectors(buf),
+                           buf->data);
+}
+
+// The oldest unused buffer: a clean one if there is any, as it needs no
+// writing.
+static struct buf *find_oldest_unused() {
+    struct buf *oldest_dirty = nullptr;
+    for (struct buf *buf = oldest; buf; buf = buf->newer) {
+        if (buf->refs) {
+            continue;
+        }
+        if (!buf->dirty) {
+            return buf;
+        }
+        if (!oldest_dirty) {
+            oldest_dirty = buf;
+        }
+    }
+    return oldest_dirty;
+}
+
+// The oldest unused buffer, out of the cache: written first if it was changed,
+// with the cache locked meanwhile. Null if every one is in use.
+static struct buf *evict_oldest() {
+    struct buf *victim = find_oldest_unused();
+    if (!victim) {
+        return nullptr;
+    }
+    if (victim->dirty && write_data(victim) != 0) {
+        printf("blk: %s: block %lu lost, cannot write it\n", victim->dev->name,
+               victim->block);
+    }
+    mark_clean(victim); // written or lost, it leaves the dirty list
+    remove_from_cache(victim);
+    return victim;
+}
+
+// A buffer with room for size bytes, its data whatever was there: a new one, or
+// once the cache is full, the oldest unused one's memory.
+static struct buf *alloc_buf(size_t size) {
+    // Take the old one's, if it is of that size
+    struct buf *buf = can_grow() ? nullptr : evict_oldest();
+    if (buf && buf->size == size) {
+        return buf;
+    }
+    if (buf) {
+        free_buf(buf);
+    }
+
+    // Allocate the buffer, then its data
+    buf = kmalloc(sizeof(*buf));
+    if (!buf) {
+        return nullptr;
+    }
+    buf->size = size;
+    buf->data = alloc_data(size);
+    if (!buf->data) {
+        kfree(buf);
+        return nullptr;
+    }
+    return buf;
+}
+
+// A buffer found in the cache, for one more user, once its data is there. If
+// its read fails, it is out of the cache already, and the last to look at it
+// frees it.
+static int use_found_buf(struct buf *buf) {
+    lru_remove(buf);
+    lru_add(buf);
+    buf->refs++;
+    while (buf->reading) {
+        cond_wait(&read_done, &cache_lock);
+    }
+    int err = buf->error;
+    if (err && --buf->refs == 0) {
+        free_buf(buf);
+    }
+    return err;
+}
+
+// The data of a new buffer, marked reading, from the disk: the cache is
+// unlocked meanwhile, and whoever wants this block waits for this read alone.
+// If it fails, the buffer leaves the cache.
+static int read_data(struct buf *buf) {
+    int err =
+        buf->dev->read(buf->dev, get_lba(buf), count_sectors(buf), buf->data);
+
+    // Tell the waiters
+    mutex_lock(&cache_lock);
+    buf->reading = false;
+    buf->error = err;
+    if (err) {
+        remove_from_cache(buf);
+        if (--buf->refs == 0) {
+            free_buf(buf);
+        }
+    }
+    cond_broadcast(&read_done);
+    mutex_unlock(&cache_lock);
+    return err;
+}
+
+// The buffer for a block, from the cache or made; its data read if needs_data,
+// else zeros.
+static int get_buf(struct blkdev *dev, uint64_t block, size_t size,
+                   bool needs_data, struct buf **out) {
+    *out = nullptr;
     if (size == 0 || size % SECTOR_SIZE) {
         return -EINVAL;
     }
 
-    mutex_lock(&bcache_lock);
-    unsigned h = hash_of(dev, block);
-    for (struct buf *b = hash[h]; b; b = b->hnext) {
-        if (b->dev == dev && b->block == block && b->size == size) {
-            lru_unlink(b);
-            lru_push(b);
-            b->refs++;
-            mutex_unlock(&bcache_lock);
-            *out = b;
-            return 0;
-        }
-    }
-
-    // Cache miss
-    struct buf *b = may_grow() ? nullptr : take_victim();
-    if (b && b->size != size) {
-        data_free(b->data, b->size);
-        b->data = data_alloc(size);
-        if (!b->data) {
-            kfree(b);
-            b = nullptr;
-        }
-    }
-    if (!b && (b = kmalloc(sizeof(*b))) != nullptr &&
-        !(b->data = data_alloc(size))) {
-        kfree(b);
-        b = nullptr;
-    }
-    if (!b) {
-        mutex_unlock(&bcache_lock);
-        return -ENOMEM;
-    }
-
-    uint32_t per = (uint32_t)(size / SECTOR_SIZE);
-    int      err = 0;
-    if (fill) {
-        err = dev->read(dev, block * per, per, b->data);
-    } else {
-        memset(b->data, 0, size);
-    }
-    if (err) {
-        data_free(b->data, size);
-        kfree(b);
-        mutex_unlock(&bcache_lock);
+    // In the cache: wait if it is being read
+    mutex_lock(&cache_lock);
+    struct buf *buf = find_buf(dev, block, size);
+    if (buf) {
+        int err = use_found_buf(buf);
+        mutex_unlock(&cache_lock);
+        *out = err ? nullptr : buf;
         return err;
     }
 
-    uint8_t *data = b->data;
-    *b            = (struct buf){.dev   = dev,
-                                 .block = block,
-                                 .size  = size,
-                                 .data  = data,
-                                 .refs  = 1,
-                                 .hnext = hash[h]};
-    hash[h]       = b;
-    lru_push(b);
-    nbuf++;
-    cache_bytes += size;
-    mutex_unlock(&bcache_lock);
-    *out = b;
-    return 0;
-}
-
-int bread(struct blkdev *dev, uint64_t block, size_t size, struct buf **out) {
-    return get(dev, block, size, 1, out);
-}
-
-int bget(struct blkdev *dev, uint64_t block, size_t size, struct buf **out) {
-    return get(dev, block, size, 0, out);
-}
-
-void brelse(struct buf *b) {
-    mutex_lock(&bcache_lock);
-    b->refs--;
-    mutex_unlock(&bcache_lock);
-}
-
-int bwrite(struct buf *b) {
-    b->dirty = 1;
-    return 0;
-}
-
-int blk_sync() {
-    int err = 0;
-    mutex_lock(&bcache_lock);
-    for (struct buf *b = oldest; b; b = b->newer) {
-        if (b->dirty) {
-            int e = write_out(b);
-            err   = err ? err : e;
-        }
+    // Else get memory for one
+    buf = alloc_buf(size);
+    if (!buf) {
+        mutex_unlock(&cache_lock);
+        return -ENOMEM;
     }
-    mutex_unlock(&bcache_lock);
+
+    // Put it in the cache, marked as being read
+    *buf = (struct buf){.dev = dev,
+                        .block = block,
+                        .size = size,
+                        .data = buf->data,
+                        .refs = 1,
+                        .reading = needs_data};
+    if (!needs_data) {
+        memset(buf->data, 0, size);
+    }
+    add_to_cache(buf);
+    mutex_unlock(&cache_lock);
+
+    // Read it, outside the lock
+    int err = needs_data ? read_data(buf) : 0;
+    *out = err ? nullptr : buf;
     return err;
 }
 
-static int kin(const struct blkdev *a, const struct blkdev *b) {
-    return a == b || a->whole == b || b->whole == a ||
-           (a->whole && a->whole == b->whole);
+int buf_read(struct blkdev *dev, uint64_t block, size_t size,
+             struct buf **out) {
+    return get_buf(dev, block, size, true, out);
 }
 
-void blk_invalidate(struct blkdev *dev) {
-    mutex_lock(&bcache_lock);
-    for (struct buf *b = oldest, *next; b; b = next) {
-        next = b->newer;
-        if (b->refs == 0 && kin(b->dev, dev)) {
-            if (b->dirty) {
-                write_out(b);
-            }
-            lru_unlink(b);
-            hash_unlink(b);
-            nbuf--;
-            cache_bytes -= b->size;
-            data_free(b->data, b->size);
-            kfree(b);
+int buf_get(struct blkdev *dev, uint64_t block, size_t size, struct buf **out) {
+    return get_buf(dev, block, size, false, out);
+}
+
+void buf_release(struct buf *buf) {
+    mutex_lock(&cache_lock);
+    buf->refs--;
+    mutex_unlock(&cache_lock);
+}
+
+#define SYNC_BATCH_SIZE 64
+// to sync_older: what was changed by the time it starts writing
+#define SYNC_ALL UINT64_MAX
+
+// The oldest of what was changed before `before`, for this caller to write: how
+// many. Each is clean from now on, so a change while it is written makes it
+// dirty again.
+static int take_batch(struct buf **batch, uint64_t before) {
+    int count = 0;
+    mutex_lock(&cache_lock);
+    while (count < SYNC_BATCH_SIZE && dirty_oldest &&
+           dirty_oldest->dirty_since <= before) {
+        struct buf *buf = dirty_oldest;
+        mark_clean(buf);
+        buf->refs++; // kept in the cache while written
+        batch[count++] = buf;
+    }
+    mutex_unlock(&cache_lock);
+    return count;
+}
+
+static void write_batch(struct buf **batch, int *errors, int count) {
+    for (int i = 0; i < count; i++) {
+        errors[i] = write_data(batch[i]);
+    }
+}
+
+// Lets go of a batch; what could not be written is dirty again, for another try
+// later. The first error, or 0.
+static int release_batch(struct buf **batch, const int *errors, int count) {
+    int first_err = 0;
+    mutex_lock(&cache_lock);
+    for (int i = 0; i < count; i++) {
+        batch[i]->refs--;
+        if (errors[i]) {
+            mark_dirty(batch[i]);
+            first_err = first_err ? first_err : errors[i];
         }
     }
-    mutex_unlock(&bcache_lock);
+    mutex_unlock(&cache_lock);
+    return first_err;
 }
 
-#define BLK_CHUNK (64 * 1024)
+// What was changed before `before`, written in the order it was changed: a
+// batch at a time, with the cache unlocked while the disk works, so that
+// finding a buffer need not wait for it.
+static int sync_older(uint64_t before) {
+    struct buf *batch[SYNC_BATCH_SIZE];
+    int errors[SYNC_BATCH_SIZE];
 
-static long blkfile_rw(struct file *f, void *ubuf, size_t n, int write) {
-    struct blkdev *d    = f->data;
-    uint64_t       size = d->sectors * SECTOR_SIZE;
-    if ((uint64_t)f->offset >= size) {
-        return 0;
+    // One caller at a time; "all" is as of now, not as of the call: a write
+    // that failed while this waited went back as a new change
+    mutex_lock(&sync_lock);
+    if (before == SYNC_ALL) {
+        before = time_get_mono();
     }
-    if (n > size - (uint64_t)f->offset) {
-        n = (size_t)(size - (uint64_t)f->offset);
-    }
-    uint8_t *k = kmalloc(BLK_CHUNK);
-    if (!k) {
-        return -ENOMEM;
-    }
-    blk_sync();
-    size_t done = 0;
-    long   err  = 0;
-    while (done < n) {
-        uint64_t off  = (uint64_t)f->offset + done;
-        uint64_t lba  = off / SECTOR_SIZE;
-        size_t   skip = (size_t)(off % SECTOR_SIZE);
-        size_t   chunk =
-            n - done < BLK_CHUNK - skip ? n - done : BLK_CHUNK - skip;
-        uint32_t secs =
-            (uint32_t)((skip + chunk + SECTOR_SIZE - 1) / SECTOR_SIZE);
-        int partial = skip || (skip + chunk) % SECTOR_SIZE;
-        if ((!write || partial) && (err = d->read(d, lba, secs, k)) != 0) {
+
+    // Write batches until there is no more, or an error
+    int err = 0;
+    while (!err) {
+        int count = take_batch(batch, before);
+        if (count == 0) {
             break;
         }
-        if (write) {
-            if (copy_from_user(k + skip, (const char *)ubuf + done, chunk) !=
-                0) {
-                err = -EFAULT;
-                break;
-            }
-            if ((err = d->write(d, lba, secs, k)) != 0) {
-                break;
-            }
-        } else if (copy_to_user((char *)ubuf + done, k + skip, chunk) != 0) {
-            err = -EFAULT;
+        write_batch(batch, errors, count);
+        err = release_batch(batch, errors, count);
+    }
+    mutex_unlock(&sync_lock);
+    return err;
+}
+
+// changed buffers in a full cache: past it, who makes one writes them
+#define MAX_DIRTY_COUNT 1024
+
+void buf_mark_dirty(struct buf *buf) {
+    mutex_lock(&cache_lock);
+    mark_dirty(buf);
+    bool too_many = dirty_count > MAX_DIRTY_COUNT && !can_grow();
+    mutex_unlock(&cache_lock);
+    if (too_many) {
+        // what cannot be written stays changed, for the flusher to try
+        sync_older(SYNC_ALL);
+    }
+}
+
+// Then the disks' own caches emptied: what sync and fsync promise is on the
+// medium.
+int blk_sync() {
+    int err = sync_older(SYNC_ALL);
+    for (int i = 0; i < device_count; i++) {
+        if (!devices[i]->parent_disk && devices[i]->flush) {
+            int flush_err = devices[i]->flush(devices[i]);
+            err = err ? err : flush_err;
+        }
+    }
+    return err;
+}
+
+static const struct blkdev *get_disk(const struct blkdev *dev) {
+    return dev->parent_disk ? dev->parent_disk : dev;
+}
+
+// What the cache holds of the disk dev is, or is part of, written if changed,
+// then gone: after a write that went around it.
+void blk_invalidate(struct blkdev *dev) {
+    mutex_lock(&sync_lock); // nothing of it on its way out meanwhile
+    mutex_lock(&cache_lock);
+    for (struct buf *buf = oldest, *next; buf; buf = next) {
+        next = buf->newer;
+        if (buf->refs || get_disk(buf->dev) != get_disk(dev)) {
+            continue;
+        }
+        if (buf->dirty) {
+            write_data(buf);
+        }
+        mark_clean(buf);
+        remove_from_cache(buf);
+        free_buf(buf);
+    }
+    mutex_unlock(&cache_lock);
+    mutex_unlock(&sync_lock);
+}
+
+// /dev/vda and the like: the sectors themselves, around the cache, which is
+// flushed first and dropped after a write. Whole sectors go straight; the ends
+// of a partial one are read.
+#define BOUNCE_SIZE (64 * 1024)
+
+// One piece, between user memory and the device, by way of bounce: whole
+// sectors around it are read, unless a write is to replace them all.
+static int transfer_piece(struct blkdev *dev, uint64_t offset, void *user_buf,
+                          size_t len, uint8_t *bounce, bool write) {
+    // Read whole sectors around the part asked for
+    uint64_t lba = offset / SECTOR_SIZE;
+    size_t skip = offset % SECTOR_SIZE;
+    uint32_t sector_count = (skip + len + SECTOR_SIZE - 1) / SECTOR_SIZE;
+    bool is_partial = skip || (skip + len) % SECTOR_SIZE;
+    if (!write || is_partial) {
+        int err = dev->read(dev, lba, sector_count, bounce);
+        if (err) {
+            return err;
+        }
+    }
+
+    // Copy in and write, or copy out
+    if (!write) {
+        return copy_to_user(user_buf, bounce + skip, len) == 0 ? 0 : -EFAULT;
+    }
+    if (copy_from_user(bounce + skip, user_buf, len) != 0) {
+        return -EFAULT;
+    }
+    return dev->write(dev, lba, sector_count, bounce);
+}
+
+static long blkfile_rw(struct file *file, void *user_buf, size_t len,
+                       bool write) {
+    // Stop at the device's end
+    struct blkdev *dev = file->data;
+    uint64_t offset = file->offset;
+    uint64_t dev_size = dev->sectors * SECTOR_SIZE;
+    if (offset >= dev_size) {
+        // a write of 0 bytes would be tried forever
+        return write && len ? -ENOSPC : 0;
+    }
+    if (len > dev_size - offset) {
+        len = dev_size - offset;
+    }
+
+    // Get a buffer; write out the cache's changes first, not the disk's own
+    // cache
+    uint8_t *bounce = kmalloc(BOUNCE_SIZE);
+    if (!bounce) {
+        return -ENOMEM;
+    }
+    sync_older(SYNC_ALL);
+
+    // Go piece by piece, each up to a sector's end
+    size_t done = 0;
+    int err = 0;
+    while (done < len) {
+        size_t room = BOUNCE_SIZE - (offset + done) % SECTOR_SIZE;
+        size_t chunk = len - done < room ? len - done : room;
+        err = transfer_piece(dev, offset + done, (char *)user_buf + done, chunk,
+                             bounce, write);
+        if (err) {
             break;
         }
         done += chunk;
     }
-    kfree(k);
+
+    // Drop the cache's copies, now stale
+    kfree(bounce);
     if (write && done) {
-        blk_invalidate(d);
+        blk_invalidate(dev);
     }
-    f->offset += (long)done;
-    return done ? (long)done : err ? err : 0;
+    file->offset += done;
+    return done ? (long)done : err;
 }
 
-static long blkfile_read(struct file *f, void *buf, size_t n) {
-    return blkfile_rw(f, buf, n, 0);
+static long blkfile_read(struct file *file, void *user_buf, size_t len) {
+    return blkfile_rw(file, user_buf, len, false);
 }
 
-static long blkfile_write(struct file *f, const void *buf, size_t n) {
-    return blkfile_rw(f, (void *)buf, n, 1);
+static long blkfile_write(struct file *file, const void *user_buf, size_t len) {
+    return blkfile_rw(file, (void *)user_buf, len, true);
 }
 
-static long blkfile_size(struct file *f) {
-    return (long)(((struct blkdev *)f->data)->sectors * SECTOR_SIZE);
+static long blkfile_size(struct file *file) {
+    return ((struct blkdev *)file->data)->sectors * SECTOR_SIZE;
 }
 
-#define BLKSSZGET    0x1268
-#define BLKGETSIZE64 0x80081272
-#define BLKFLSBUF    0x1261
-#define BLKRRPART    0x125f
+#define BLKRRPART    0x125f     // read the partition table again
+#define BLKFLSBUF    0x1261     // forget what is cached of it
+#define BLKSSZGET    0x1268     // the sector size
+#define BLKGETSIZE64 0x80081272 // the device's size in bytes
 
-static long blkfile_ioctl(struct file *f, unsigned long req, void *arg) {
-    struct blkdev *d = f->data;
-    if (req == BLKGETSIZE64) {
-        uint64_t v = d->sectors * SECTOR_SIZE;
-        return copy_to_user(arg, &v, sizeof(v));
+static long blkfile_ioctl(struct file *file, unsigned long request,
+                          void *user_arg) {
+    struct blkdev *dev = file->data;
+    switch (request) {
+    case BLKGETSIZE64: {
+        uint64_t size = dev->sectors * SECTOR_SIZE;
+        return copy_to_user(user_arg, &size, sizeof size);
     }
-    if (req == BLKSSZGET) {
-        int v = SECTOR_SIZE;
-        return copy_to_user(arg, &v, sizeof(v));
+    case BLKSSZGET: {
+        int sector_size = SECTOR_SIZE;
+        return copy_to_user(user_arg, &sector_size, sizeof sector_size);
     }
-    if (req == BLKFLSBUF) {
-        blk_invalidate(d);
+    case BLKFLSBUF:
+        blk_invalidate(dev);
         return 0;
+    case BLKRRPART:
+        return blk_rescan(dev);
+    default:
+        return -ENOTTY;
     }
-    if (req == BLKRRPART) {
-        return blk_rescan(d);
-    }
-    return -ENOTTY;
 }
 
 static const struct file_ops blkfile_ops = {
-    .read  = blkfile_read,
+    .read = blkfile_read,
     .write = blkfile_write,
-    .size  = blkfile_size,
+    .size = blkfile_size,
     .ioctl = blkfile_ioctl,
 };
 
@@ -473,49 +772,52 @@ int blk_open(struct blkdev *dev, int flags, struct file **out) {
     return (*out = file_create(&blkfile_ops, flags, dev)) ? 0 : -ENOMEM;
 }
 
-int blk_index(const struct blkdev *dev) {
-    for (int i = 0; i < ndevs; i++) {
-        if (devs[i] == dev) {
+int blk_get_index(const struct blkdev *dev) {
+    for (int i = 0; i < device_count; i++) {
+        if (devices[i] == dev) {
             return i;
         }
     }
     return -1;
 }
 
-#define FLUSH_EVERY (5 * NSEC)
+#define FLUSH_INTERVAL (5 * NSEC) // as Linux's dirty_writeback_centisecs has it
+// and its dirty_expire_centisecs: what is older goes
+#define MAX_DIRTY_AGE (30 * NSEC)
 
-static void *flusher(void *arg) {
+static void *run_flusher(void *arg) {
     (void)arg;
     while (1) {
-        uint64_t fl = spin_lock_irqsave(&sched_lock);
-        sleep_until(nullptr, time_get_mono() + FLUSH_EVERY);
-        spin_unlock_irqrestore(&sched_lock, fl);
-        blk_sync();
+        // Sleep a while
+        uint64_t flags = spin_lock_irqsave(&sched_lock);
+        sleep_until(nullptr, time_get_mono() + FLUSH_INTERVAL);
+        spin_unlock_irqrestore(&sched_lock, flags);
+
+        // Write back what is due
+        uint64_t now = time_get_mono();
+        uint64_t before = now > MAX_DIRTY_AGE ? now - MAX_DIRTY_AGE : 0;
+        sync_older(before);
     }
     return nullptr;
 }
 
 void blk_start_flusher() {
-    if (!thread_create("flusher", flusher, nullptr, SCHED_OTHER, 0)) {
-        printf("blk: cannot start flusher thread");
+    if (!thread_create("flusher", run_flusher, nullptr, SCHED_OTHER, 0)) {
+        printf("blk: cannot start flusher thread\n");
     }
 }
 
-void bforget(struct blkdev *dev, uint64_t block, size_t size) {
-    mutex_lock(&bcache_lock);
-    for (struct buf *b = hash[hash_of(dev, block)]; b; b = b->hnext) {
-        if (b->dev == dev && b->block == block && b->size == size) {
-            b->dirty = 0;
-            if (!b->refs) {
-                lru_unlink(b);
-                hash_unlink(b);
-                nbuf--;
-                cache_bytes -= b->size;
-                data_free(b->data, b->size);
-                kfree(b);
-            }
-            break;
+void buf_forget(struct blkdev *dev, uint64_t block, size_t size) {
+    mutex_lock(&cache_lock);
+    struct buf *buf = find_buf(dev, block, size);
+
+    // Not to be written; and unless someone uses it, gone
+    if (buf) {
+        mark_clean(buf);
+        if (!buf->refs) {
+            remove_from_cache(buf);
+            free_buf(buf);
         }
     }
-    mutex_unlock(&bcache_lock);
+    mutex_unlock(&cache_lock);
 }

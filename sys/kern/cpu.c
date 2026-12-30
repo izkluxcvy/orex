@@ -1,4 +1,4 @@
 #include <cpu.h>
 
-struct cpu cpus[MAX_CPUS];
-int        ncpu = 1;
+struct cpu cpus[MAXCPU];
+int cpu_count = 1;

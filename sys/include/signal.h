@@ -3,9 +3,10 @@
 #include <stdint.h>
 
 struct proc;
-struct sigq;
+struct queued_signal;
 struct thread;
 
+// Linux numbering: the classic 1-31, then real-time 32-64.
 #define NSIG     65
 #define SIGRTMIN 32
 
@@ -84,84 +85,97 @@ struct thread;
 
 struct k_sigaction {
     uintptr_t handler;
-    uint64_t  flags;
+    uint64_t flags;
     uintptr_t restorer;
-    uint64_t  mask;
+    uint64_t mask;
 };
 
+// Linux's siginfo_t, 128 bytes.
 struct siginfo {
     int32_t si_signo, si_errno, si_code, pad;
     union {
         struct {
-            int32_t  pid;
+            int32_t pid;
             uint32_t uid;
             union {
-                int32_t  status;
-                uint64_t value;
+                int32_t status; // SIGCHLD
+                uint64_t value; // sigqueue
             };
         };
-        uintptr_t addr;
-        uint8_t   bytes[112];
+        uintptr_t addr; // faults
+        uint8_t bytes[112];
     };
 };
 
 static_assert(sizeof(struct siginfo) == 128);
 
+// sigaltstack's stack_t.
 struct k_stack {
     uintptr_t sp;
-    int32_t   flags;
-    uint32_t  pad;
-    uint64_t  size;
+    int32_t flags;
+    uint32_t pad;
+    uint64_t size;
 };
 
+// A thread's own: its mask, what was sent to it alone, its alternate stack.
+// Handlers and what was sent to the whole process live in struct proc.
 struct thread_sig {
-    uint64_t       pending;
-    uint64_t       blocked;
-    uint64_t       saved;
-    int            restore;
-    uint64_t       waitset;
-    struct k_stack altstack;
-    struct siginfo info[SIGRTMIN];
-    struct sigq   *queue;
+    uint64_t pending;
+    uint64_t blocked;
+    uint64_t saved_mask; // sigsuspend's mask to put back
+    bool has_saved_mask; // whether saved_mask is set
+    uint64_t wait_set;   // sigtimedwait's: these wake it too
+    struct k_stack alt_stack;
+    struct siginfo infos[SIGRTMIN]; // the first sender of each
+    struct queued_signal *queue;    // real-time: every sender
 };
 
-#define ERESTARTSYS    512
-#define ERESTARTNOINTR 513
-#define ERESTARTNOHAND 514
+// The restartable EINTRs, which never reach user mode.
+#define ERESTARTSYS    512 // restart unless a handler without SA_RESTART runs
+#define ERESTARTNOINTR 513 // always restart
+#define ERESTARTNOHAND 514 // restart only if no handler runs
 
-void signal_send(struct proc *p, int sig);
-void signal_send_locked(struct proc *p, int sig);
-int  signal_send_info_locked(struct proc *p, const struct siginfo *info);
-int  signal_send_thread_locked(struct thread *t, const struct siginfo *info);
-int  signal_group_locked(int pgid, int sig);
+// From the kernel itself (SI_KERNEL); _info forms carry who and why.
+// A process's signals go to whichever of its threads takes them.
+void signal_send(struct proc *proc, int sig);
+void signal_send_locked(struct proc *proc, int sig); // sched_lock held
+int signal_send_info_locked(struct proc *proc, const struct siginfo *info);
+int signal_send_thread_locked(struct thread *thread,
+                              const struct siginfo *info);
+bool signal_send_group_locked(int pgid, int sig); // sched_lock held
 
+// For a fault: taken even if blocked or ignored.
 void signal_force(int sig, int code, uintptr_t addr);
 
-int  signal_pending();
-int  signal_killed();
-void signal_mask_during(uint64_t mask);
-void signal_mask_end(long ret);
-void signal_deliver(void *frame);
+// A signal to act on, or the process stopping, exiting or exec'ing.
+bool signal_is_pending();
+bool signal_is_killed(); // SIGKILL on its way, or the process ending
+void signal_set_wait_mask(uint64_t mask);
+void signal_restore_mask(long result);
+void signal_deliver(void *frame); // on the way back to user mode
 
-void signal_thread_init(struct thread *t, struct thread *from);
-void signal_thread_exit(struct thread *t);
+// or null
+void signal_thread_init(struct thread *thread, struct thread *creator);
+void signal_thread_exit(struct thread *thread);
 void signal_fork(struct proc *child, struct proc *parent);
-void signal_exec(struct proc *p);
-void signal_exit(struct proc *p);
-int  signal_ignored_or_blocked(struct proc *p, int sig);
-void signal_kick_others_locked(struct proc *p);
+void signal_exec(struct proc *proc);
+void signal_exit(struct proc *proc); // drops what is still queued
+// sched_lock held
+bool signal_is_ignored_or_blocked(struct proc *proc, int sig);
+void signal_kick_others_locked(struct proc *proc); // into signal_deliver
 
 long sys_kill(long pid, long sig);
-long sys_rt_sigaction(long sig, const struct k_sigaction *uact,
-                      struct k_sigaction *uold, long setsize);
-long sys_rt_sigprocmask(long how, const uint64_t *uset, uint64_t *uold,
-                        long setsize);
+long sys_rt_sigaction(long sig, const struct k_sigaction *user_action,
+                      struct k_sigaction *user_old, long set_size);
+long sys_rt_sigprocmask(long how, const uint64_t *user_set, uint64_t *user_old,
+                        long set_size);
 long sys_rt_sigreturn();
-long sys_rt_sigpending(uint64_t *uset, long setsize);
-long sys_rt_sigsuspend(const uint64_t *umask, long setsize);
-long sys_rt_sigtimedwait(const uint64_t *uset, struct siginfo *uinfo,
-                         const void *utimeout, long setsize);
-long sys_rt_sigqueueinfo(long pid, long sig, const struct siginfo *uinfo);
-long sys_sigaltstack(const struct k_stack *uss, struct k_stack *uold);
+long sys_rt_sigpending(uint64_t *user_set, long set_size);
+long sys_rt_sigsuspend(const uint64_t *user_mask, long set_size);
+long sys_rt_sigtimedwait(const uint64_t *user_set, struct siginfo *user_info,
+                         const void *user_timeout, long set_size);
+long sys_rt_sigqueueinfo(long pid, long sig, const struct siginfo *user_info);
+long sys_sigaltstack(const struct k_stack *user_stack,
+                     struct k_stack *user_old);
 long sys_tgkill(long tgid, long tid, long sig);
 long sys_pause();

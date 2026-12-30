@@ -7,12 +7,17 @@ struct waitq {
     struct thread *tail;
 };
 
-void waitq_init(struct waitq *wq);
+void waitq_init(struct waitq *wait_queue);
 
-void waitq_sleep(struct waitq *wq);
-int  waitq_sleep_intr(struct waitq *wq);
+// With sched_lock held, and held again on return: whoever wakes it must take
+// the lock too.
+void waitq_sleep(struct waitq *wait_queue);
 
-void waitq_remove(struct waitq *wq, struct thread *t);
+// The same, but a timer or a signal may end the sleep: -EINTR for a signal, or
+// if one is pending already.
+int waitq_sleep_intr(struct waitq *wait_queue);
 
-void waitq_wakeup_one(struct waitq *wq);
-void waitq_wakeup_all(struct waitq *wq);
+void waitq_remove(struct waitq *wait_queue, struct thread *thread);
+
+void waitq_wakeup_one(struct waitq *wait_queue);
+void waitq_wakeup_all(struct waitq *wait_queue);

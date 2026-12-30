@@ -8,6 +8,7 @@
 #include <exec.h>
 #include <kmalloc.h>
 #include <memcpy.h>
+#include <proc.h>
 #include <random.h>
 #include <resource.h>
 #include <uaccess.h>
@@ -20,179 +21,217 @@
 
 #define EXEC_PHNUM_MAX 64
 
-static int bad_header(const Elf64_Ehdr *eh) {
-    return eh->e_ident[0] != ELFMAG0 || eh->e_ident[1] != 'E' ||
-           eh->e_ident[2] != 'L' || eh->e_ident[3] != 'F' ||
-           eh->e_ident[4] != ELFCLASS64 ||
-           (eh->e_type != ET_EXEC && eh->e_type != ET_DYN) ||
-           eh->e_machine != ELF_MACHINE ||
-           eh->e_phentsize != sizeof(Elf64_Phdr) ||
-           eh->e_phnum > EXEC_PHNUM_MAX;
+static bool is_bad_header(const Elf64_Ehdr *header) {
+    const uint8_t *ident = header->e_ident;
+    bool is_elf64 = ident[0] == ELFMAG0 && ident[1] == 'E' && ident[2] == 'L' &&
+                    ident[3] == 'F' && ident[4] == ELFCLASS64;
+    bool is_program = header->e_type == ET_EXEC || header->e_type == ET_DYN;
+    return !is_elf64 || !is_program || header->e_machine != ELF_MACHINE ||
+           header->e_phentsize != sizeof(Elf64_Phdr) ||
+           header->e_phnum > EXEC_PHNUM_MAX;
 }
 
-static int bad_segment(const Elf64_Phdr *ph, uint64_t file_size) {
-    return ph->p_offset > file_size ||
-           ph->p_filesz > file_size - ph->p_offset ||
-           ph->p_filesz > ph->p_memsz || ph->p_vaddr < USER_BASE ||
-           ph->p_memsz > USER_TOP - ph->p_vaddr ||
-           (ph->p_vaddr - ph->p_offset) % PAGE_SIZE != 0;
+static bool is_bad_segment(const Elf64_Phdr *segment, uint64_t file_size) {
+    bool outside_file = segment->p_offset > file_size ||
+                        segment->p_filesz > file_size - segment->p_offset ||
+                        segment->p_filesz > segment->p_memsz;
+    bool outside_user = segment->p_vaddr < USER_BASE ||
+                        segment->p_vaddr >= USER_TOP ||
+                        segment->p_memsz > USER_TOP - segment->p_vaddr;
+    return outside_file || outside_user ||
+           (segment->p_vaddr - segment->p_offset) % PAGE_SIZE != 0;
 }
 
-static int segment_prot(uint32_t flags) {
+static int get_segment_prot(uint32_t flags) {
     return ((flags & PF_R) ? PROT_READ : 0) |
            ((flags & PF_W) ? PROT_WRITE : 0) | ((flags & PF_X) ? PROT_EXEC : 0);
 }
 
-static uintptr_t pages(uint64_t r, int bits) {
-    return (uintptr_t)(r & ((1ULL << bits) - 1)) * PAGE_SIZE;
+// Page-granular chance, 2^bits pages' worth.
+static uintptr_t pick_random_pages(uint64_t random, int bits) {
+    return (uintptr_t)(random & ((1ull << bits) - 1)) * PAGE_SIZE;
 }
 
-void exec_layout(struct vmspace *vm, struct exec_layout *l) {
-    static int off = -1;
-    if (off < 0) {
-        off = cmdline_get("norandmaps", nullptr, 0);
+void exec_choose_layout(struct vmspace *vm, struct exec_layout *layout) {
+    static int disabled = -1; // not known yet
+    if (disabled < 0) {
+        disabled = cmdline_find("norandmaps", nullptr, 0);
     }
-    uint64_t r[4] = {0};
-    if (!off) {
-        random_fill(r, sizeof(r));
+    uint64_t random[4] = {0};
+    if (!disabled) {
+        random_fill(random, sizeof random);
     }
-    vm->stack_top = USER_STACK_TOP - pages(r[0], 18);
-    vm->mmap_top = vm->stack_top - USER_STACK_MAX - MMAP_GAP - pages(r[1], 27);
-    l->interp_base = EXEC_INTERP_BASE - pages(r[2], 26);
-    l->pie_base = EXEC_PIE_BASE + pages(r[3], 28);
-    l->brk_gap = pages(r[3] >> 32, 13);
+
+    // Stack within 1 GiB below the top; mmap's within 512 GiB below that, above
+    // the interpreter's 256 GiB; a PIE program within 1 TiB; its break 32 MiB
+    // on at most.
+    vm->stack_top = USER_STACK_TOP - pick_random_pages(random[0], 18);
+    vm->mmap_top = vm->stack_top - USER_STACK_MAX - MMAP_GAP -
+                   pick_random_pages(random[1], 27);
+    layout->interp_base = EXEC_INTERP_BASE - pick_random_pages(random[2], 26);
+    layout->pie_base = EXEC_PIE_BASE + pick_random_pages(random[3], 28);
+    layout->brk_gap = pick_random_pages(random[3] >> 32, 13);
 }
 
-int exec_load(struct vmspace *vm, struct vnode *vn, uintptr_t base,
-              struct exec_image *img, char *interp, int main) {
-    Elf64_Ehdr eh;
-    if (vnode_read(vn, &eh, sizeof(eh), 0) != sizeof(eh) || bad_header(&eh)) {
+// PT_INTERP's string, a path that ends in NUL.
+static int read_interp_path(struct vnode *vnode, const Elf64_Phdr *segment,
+                            char *path) {
+    size_t size = segment->p_filesz;
+    if (size < 2 || size > EXEC_INTERP_MAX ||
+        vnode_read(vnode, path, size, segment->p_offset) != (long)size ||
+        path[size - 1] != '\0') {
         return -ENOEXEC;
     }
-    uintptr_t bias = eh.e_type == ET_DYN ? base : 0;
-    size_t phsize = eh.e_phnum * sizeof(Elf64_Phdr);
-    Elf64_Phdr *ph = kmalloc(phsize ? phsize : 1);
-    if (!ph) {
+    return 0;
+}
+
+// Maps a PT_LOAD segment, its p_vaddr already moved to where it goes.
+static int map_segment(struct vmspace *vm, struct vnode *vnode,
+                       const Elf64_Phdr *segment) {
+    if (is_bad_segment(segment, vnode->size)) {
+        return -ENOEXEC;
+    }
+    uintptr_t start = page_round_down(segment->p_vaddr);
+    uintptr_t end = page_round_up(segment->p_vaddr + segment->p_memsz);
+    uintptr_t file_end = segment->p_vaddr + segment->p_filesz;
+    int err = vm_map(vm, start, end, get_segment_prot(segment->p_flags), vnode,
+                     segment->p_offset - (segment->p_vaddr - start), file_end);
+    // -EINVAL: two segments share a page
+    return err == -EINVAL ? -ENOEXEC : err;
+}
+
+// A program or its interpreter mapped: at its own addresses if ET_EXEC, else
+// moved to base. interp, if not null, gets PT_INTERP's path ("" if none); main
+// sets the break after it.
+int exec_load(struct vmspace *vm, struct vnode *vnode, uintptr_t base,
+              struct exec_image *image, char *interp, bool main) {
+    // Read the headers
+    Elf64_Ehdr header;
+    if (vnode_read(vnode, &header, sizeof(header), 0) != sizeof(header) ||
+        is_bad_header(&header)) {
+        return -ENOEXEC;
+    }
+    size_t phdrs_size = header.e_phnum * sizeof(Elf64_Phdr);
+    Elf64_Phdr *phdrs = kmalloc(phdrs_size ? phdrs_size : 1);
+    if (!phdrs) {
         return -ENOMEM;
     }
     int err =
-        vnode_read(vn, ph, phsize, eh.e_phoff) == (long)phsize ? 0 : -ENOEXEC;
+        vnode_read(vnode, phdrs, phdrs_size, header.e_phoff) == (long)phdrs_size
+            ? 0
+            : -ENOEXEC;
+
+    // Go through the program headers
+    uintptr_t bias = header.e_type == ET_DYN ? base : 0;
+    uintptr_t program_end = 0;
+    uintptr_t phdrs_vaddr = 0; // as PT_PHDR says
+    // as found in a segment, for a file with no PT_PHDR
+    uintptr_t phdrs_in_segment = 0;
     if (interp) {
         interp[0] = '\0';
     }
+    for (int i = 0; !err && i < header.e_phnum; i++) {
+        Elf64_Phdr segment = phdrs[i];
+        segment.p_vaddr += bias;
+        if (segment.p_type == PT_PHDR) {
+            phdrs_vaddr = segment.p_vaddr;
+        } else if (segment.p_type == PT_INTERP && interp) {
+            err = read_interp_path(vnode, &segment, interp);
+        } else if (segment.p_type == PT_LOAD && segment.p_memsz != 0) {
+            err = map_segment(vm, vnode, &segment);
 
-    uintptr_t brk = 0, phdr = 0, phdr_in_load = 0;
-    for (int i = 0; !err && i < eh.e_phnum; i++) {
-        if (ph[i].p_type == PT_PHDR) {
-            phdr = ph[i].p_vaddr + bias;
-        }
-        if (ph[i].p_type == PT_INTERP && interp) {
-            if (ph[i].p_filesz < 2 || ph[i].p_filesz > EXEC_INTERP_MAX ||
-                vnode_read(vn, interp, ph[i].p_filesz, ph[i].p_offset) !=
-                    (long)ph[i].p_filesz) {
-                err = -ENOEXEC;
+            // Note where it ends, and whether it holds the program headers
+            uintptr_t end = page_round_up(segment.p_vaddr + segment.p_memsz);
+            program_end = end > program_end ? end : program_end;
+            if (header.e_phoff >= segment.p_offset &&
+                header.e_phoff + phdrs_size <=
+                    segment.p_offset + segment.p_filesz) {
+                phdrs_in_segment =
+                    segment.p_vaddr + (header.e_phoff - segment.p_offset);
             }
-            continue;
-        }
-        if (ph[i].p_type != PT_LOAD || ph[i].p_memsz == 0) {
-            continue;
-        }
-        Elf64_Phdr seg = ph[i];
-        seg.p_vaddr += bias;
-        if (bad_segment(&seg, vn->size)) {
-            err = -ENOEXEC;
-            break;
-        }
-        uintptr_t start = seg.p_vaddr & ~(PAGE_SIZE - 1);
-        uintptr_t end =
-            (seg.p_vaddr + seg.p_memsz + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
-        err = vm_map(vm, start, end, segment_prot(seg.p_flags), vn,
-                     seg.p_offset - (seg.p_vaddr - start),
-                     seg.p_vaddr + seg.p_filesz);
-        if (err == -EINVAL) {
-            err = -ENOEXEC;
-        }
-        brk = end > brk ? end : brk;
-        if (eh.e_phoff >= seg.p_offset &&
-            eh.e_phoff + phsize <= seg.p_offset + seg.p_filesz) {
-            phdr_in_load = seg.p_vaddr + (eh.e_phoff - seg.p_offset);
         }
     }
-    kfree(ph);
-    uintptr_t entry = eh.e_entry + bias;
-    if (!err && (entry < USER_BASE || entry >= USER_TOP)) {
-        err = -ENOEXEC;
+    kfree(phdrs);
+    if (err) {
+        return err;
     }
-    if (!err) {
-        if (main) {
-            vm->brk_base = vm->brk = brk;
-        }
-        img->entry = entry;
-        img->phdr = phdr ? phdr : phdr_in_load;
-        img->phnum = eh.e_phnum;
-        img->base = bias;
+
+    // Check the entry point; say what was loaded
+    uintptr_t entry = header.e_entry + bias;
+    if (entry < USER_BASE || entry >= USER_TOP) {
+        return -ENOEXEC;
     }
-    return err;
+    if (main) {
+        vm->brk_base = vm->brk = program_end;
+    }
+    image->entry = entry;
+    image->phdrs = phdrs_vaddr ? phdrs_vaddr : phdrs_in_segment;
+    image->phdr_count = header.e_phnum;
+    image->base = bias;
+    return 0;
 }
 
-static int args_init(struct exec_args *a) {
-    *a = (struct exec_args){0};
-    a->buf = kmalloc(EXEC_STRINGS_MAX);
-    return a->buf ? 0 : -ENOMEM;
+static int init_args(struct exec_args *args) {
+    *args = (struct exec_args){0};
+    args->buf = kmalloc(EXEC_STRINGS_MAX);
+    return args->buf ? 0 : -ENOMEM;
 }
 
-void exec_args_free(struct exec_args *a) {
-    kfree(a->buf);
-    a->buf = nullptr;
+void exec_free_args(struct exec_args *args) {
+    kfree(args->buf);
+    args->buf = nullptr;
 }
 
-static int args_push(struct exec_args *a, const char *s, int user) {
-    size_t room = EXEC_STRINGS_MAX - a->len;
-    long n;
-
+static int add_string(struct exec_args *args, const char *string, bool user) {
+    // Check there is room left
+    char *dest = args->buf + args->len;
+    size_t room = EXEC_STRINGS_MAX - args->len;
     if (room == 0) {
         return -E2BIG;
     }
 
+    // Copy it in, from the user's memory or the kernel's
+    size_t len = 0;
     if (user) {
-        n = copy_string_from_user(a->buf + a->len, s, room);
-        if (n == -ENAMETOOLONG) {
+        long copied = copy_string_from_user(dest, string, room);
+        if (copied < 0) {
+            return copied == -ENAMETOOLONG ? -E2BIG : (int)copied;
+        }
+        len = copied;
+    } else {
+        while (string[len]) {
+            len++;
+        }
+        if (len >= room) {
             return -E2BIG;
         }
-        if (n < 0) {
-            return (int)n;
-        }
-    } else {
-        for (n = 0; s[n]; n++) {
-            if ((size_t)n + 1 >= room) {
-                return -E2BIG;
-            }
-            a->buf[a->len + n] = s[n];
-        }
-        a->buf[a->len + n] = '\0';
+        memcpy(dest, string, len + 1);
     }
-    a->len += (size_t)n + 1;
+
+    // Count it with its NUL
+    args->len += len + 1;
     return 0;
 }
 
-static int args_push_vector(struct exec_args *a, const char *const *vec,
-                            int user, int *count) {
-    for (*count = 0; vec; (*count)++) {
-        const char *s;
+static int add_strings(struct exec_args *args, const char *const *strings,
+                       bool user, int *count) {
+    for (*count = 0; strings; (*count)++) {
+        const char *string;
         if (user) {
-            if (copy_from_user(&s, &vec[*count], sizeof(s)) != 0) {
+            if (copy_from_user(&string, &strings[*count], sizeof(string)) !=
+                0) {
                 return -EFAULT;
             }
         } else {
-            s = vec[*count];
+            string = strings[*count];
         }
-        if (!s) {
+        if (!string) {
             break;
         }
         if (*count >= EXEC_ARGV_MAX) {
             return -E2BIG;
         }
-        int err = args_push(a, s, user);
+        int err = add_string(args, string, user);
         if (err) {
             return err;
         }
@@ -200,115 +239,176 @@ static int args_push_vector(struct exec_args *a, const char *const *vec,
     return 0;
 }
 
-static int args_collect(struct exec_args *a, const char *const *argv,
-                        const char *const *envp, int user) {
-    int err = args_init(a);
+static int copy_args(struct exec_args *args, const char *const *argv,
+                     const char *const *envp, bool user) {
+    int err = init_args(args);
     if (!err) {
-        err = args_push_vector(a, argv, user, &a->argc);
+        err = add_strings(args, argv, user, &args->argc);
     }
     if (!err) {
-        err = args_push_vector(a, envp, user, &a->envc);
+        err = add_strings(args, envp, user, &args->envc);
     }
     if (err) {
-        exec_args_free(a);
+        exec_free_args(args);
     }
     return err;
 }
 
-int exec_args_from_kernel(struct exec_args *a, const char *const *argv,
+int exec_copy_kernel_args(struct exec_args *args, const char *const *argv,
                           const char *const *envp) {
-    return args_collect(a, argv, envp, 0);
+    return copy_args(args, argv, envp, false);
 }
 
-int exec_args_from_user(struct exec_args *a, const char *const *uargv,
+int exec_copy_user_args(struct exec_args *args, const char *const *uargv,
                         const char *const *uenvp) {
-    return args_collect(a, uargv, uenvp, 1);
+    return copy_args(args, uargv, uenvp, true);
 }
 
-#define STACK_MIN (64 * 1024)
+#define STACK_MIN_SIZE (64 * 1024) // whatever RLIMIT_STACK says
 
-int exec_setup_stack(struct vmspace *vm, const struct exec_args *a,
-                     const struct exec_image *img, const struct cred *c,
+#define STACK_ALIGN 16  // what the ABI asks of rsp at a program's start
+#define CLOCK_TICKS 100 // times()'s ticks in a second
+
+static uintptr_t round_down_stack(uintptr_t addr) {
+    return addr & ~(uintptr_t)(STACK_ALIGN - 1);
+}
+
+// As long as RLIMIT_STACK says, within reason.
+static int map_stack(struct vmspace *vm) {
+    uint64_t limit = rlimit_get(RLIMIT_STACK);
+    uint64_t size =
+        limit < USER_STACK_MAX ? page_round_down(limit) : USER_STACK_MAX;
+    size = size < STACK_MIN_SIZE ? STACK_MIN_SIZE : size;
+    return vm_map(vm, vm->stack_top - size, vm->stack_top,
+                  PROT_READ | PROT_WRITE, nullptr, 0, 0);
+}
+
+// Pointers to the next string_count strings of args, from *offset on, and a
+// null after them. The strings are at strings in the new program's memory. How
+// many words it made.
+static size_t fill_pointers(uint64_t *words, int string_count,
+                            const struct exec_args *args, uintptr_t strings,
+                            size_t *offset) {
+    for (int i = 0; i < string_count; i++) {
+        words[i] = strings + *offset;
+        while (args->buf[*offset]) {
+            (*offset)++;
+        }
+        (*offset)++; // past the NUL
+    }
+    words[string_count] = 0;
+    return (size_t)string_count + 1;
+}
+
+// From the top: AT_EXECFN's string, AT_RANDOM's bytes, argv and envp
+// strings, then argc, argv[], NULL, envp[], NULL and the auxv pairs.
+int exec_setup_stack(struct vmspace *vm, const struct exec_args *args,
+                     const struct exec_image *image, const struct cred *cred,
                      const char *path, uintptr_t *rsp) {
-    uintptr_t top = vm->stack_top;
-    uint64_t limit = rlimit_cur(RLIMIT_STACK);
-    uint64_t span = limit < USER_STACK_MAX ? limit : USER_STACK_MAX;
-    span = span < STACK_MIN ? STACK_MIN : span & ~0xfffULL;
-    int err =
-        vm_map(vm, top - span, top, PROT_READ | PROT_WRITE, nullptr, 0, 0);
+    int err = map_stack(vm);
     if (err) {
         return err;
     }
 
-    size_t pathlen = 0;
-    while (path[pathlen]) {
-        pathlen++;
+    // Place the strings, from the top down
+    size_t path_size = 1; // with its NUL
+    while (path[path_size - 1]) {
+        path_size++;
     }
-    uintptr_t execfn = top - (pathlen + 1);
-    uintptr_t random = (execfn - 16) & ~(uintptr_t)15;
-    uintptr_t strings = (random - a->len) & ~(uintptr_t)15;
+    uintptr_t execfn = vm->stack_top - path_size;
+    uint8_t random_bytes[16];
+    random_fill(random_bytes, sizeof(random_bytes));
+    uintptr_t random = round_down_stack(execfn - sizeof(random_bytes));
+    uintptr_t strings = round_down_stack(random - args->len);
 
+    // Make the auxiliary vector
+    // clang-format off
     uint64_t aux[] = {
-        AT_PHDR,   img->phdr,
+        AT_PHDR,   image->phdrs,
         AT_PHENT,  sizeof(Elf64_Phdr),
-        AT_PHNUM,  (uint64_t)img->phnum,
+        AT_PHNUM,  image->phdr_count,
         AT_PAGESZ, PAGE_SIZE,
-        AT_BASE,   img->interp_base,
+        AT_BASE,   image->interp_base, // 0 with no interpreter
         AT_FLAGS,  0,
-        AT_ENTRY,  img->entry,
-        AT_UID,    c->ruid,
-        AT_EUID,   c->euid,
-        AT_GID,    c->rgid,
-        AT_EGID,   c->egid,
+        AT_ENTRY,  image->entry,
+        AT_UID,    cred->ruid,
+        AT_EUID,   cred->euid,
+        AT_GID,    cred->rgid,
+        AT_EGID,   cred->egid,
         AT_HWCAP,  cpu_hwcap(),
-        AT_CLKTCK, 100,
-        AT_SECURE, c->euid != c->ruid || c->egid != c->rgid,
+        AT_CLKTCK, CLOCK_TICKS,
+        AT_SECURE, cred->euid != cred->ruid || cred->egid != cred->rgid,
         AT_RANDOM, random,
         AT_EXECFN, execfn,
         AT_NULL,   0,
     };
+    // clang-format on
 
-    size_t nptr = 1 + (size_t)a->argc + 1 + (size_t)a->envc + 1;
-    size_t size = nptr * sizeof(uint64_t) + sizeof(aux);
-    uintptr_t sp = (strings - size) & ~(uintptr_t)15;
-
-    uint64_t *vec = kmalloc(size);
-    if (!vec) {
+    // Place the pointers and the vector below them; make them in a buffer of
+    // ours
+    size_t pointer_count =
+        1 + ((size_t)args->argc + 1) + ((size_t)args->envc + 1);
+    size_t size = pointer_count * sizeof(uint64_t) + sizeof(aux);
+    uintptr_t stack = round_down_stack(strings - size);
+    uint64_t *words = kmalloc(size);
+    if (!words) {
         return -ENOMEM;
     }
-    size_t n = 0;
-    uintptr_t str = strings;
-    vec[n++] = (uint64_t)a->argc;
-    for (int i = 0; i <= a->argc + a->envc; i++) {
-        if (i == a->argc) {
-            vec[n++] = 0;
-        }
-        if (i == a->argc + a->envc) {
-            break;
-        }
-        vec[n++] = str;
-        while (a->buf[str - strings]) {
-            str++;
-        }
-        str++;
-    }
-    vec[n++] = 0;
-    memcpy(&vec[n], aux, sizeof(aux));
+    size_t offset = 0;
+    size_t count = 0;
+    words[count++] = args->argc;
+    count += fill_pointers(&words[count], args->argc, args, strings, &offset);
+    count += fill_pointers(&words[count], args->envc, args, strings, &offset);
+    memcpy(&words[count], aux, sizeof(aux));
 
-    uint8_t rnd[16];
-    random_fill(rnd, sizeof(rnd));
-    err = vm_write(vm, execfn, path, pathlen + 1);
+    // Write it all to the new address space
+    err = vm_write(vm, execfn, path, path_size);
     if (!err) {
-        err = vm_write(vm, random, rnd, sizeof(rnd));
+        err = vm_write(vm, random, random_bytes, sizeof(random_bytes));
     }
     if (!err) {
-        err = vm_write(vm, strings, a->buf, a->len);
+        err = vm_write(vm, strings, args->buf, args->len);
     }
     if (!err) {
-        err = vm_write(vm, sp, vec, size);
+        err = vm_write(vm, stack, words, size);
     }
-    kfree(vec);
+    kfree(words);
 
-    *rsp = sp;
+    *rsp = stack;
     return err;
+}
+
+// execveat's AT_EMPTY_PATH with "" runs dirfd's file: fexecve.
+long sys_execveat(long dirfd, const char *upath, const char *const *uargv,
+                  const char *const *uenvp, long flags) {
+    if (flags & ~(long)(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW)) {
+        return -EINVAL;
+    }
+    char *path = kmalloc(PATH_MAX);
+    if (!path) {
+        return -ENOMEM;
+    }
+    long err = copy_string_from_user(path, upath, PATH_MAX);
+    struct vnode *given = nullptr;
+    if (err >= 0 && (dirfd != AT_FDCWD || flags)) {
+        err = upath_lookup(dirfd, upath, flags, &given);
+    }
+    struct exec_args args;
+    if (err >= 0) {
+        err = exec_copy_user_args(&args, uargv, uenvp);
+    }
+    if (err >= 0) {
+        err = proc_exec(path[0] ? path : "fexecve", given, &args);
+        exec_free_args(&args);
+    }
+    if (given) {
+        vnode_put(given);
+    }
+    kfree(path);
+    return err < 0 ? err : 0;
+}
+
+long sys_execve(const char *upath, const char *const *uargv,
+                const char *const *uenvp) {
+    return sys_execveat(AT_FDCWD, upath, uargv, uenvp, 0);
 }

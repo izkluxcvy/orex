@@ -2,7 +2,10 @@
 
 #include "trap.h"
 
+void trap_common();
+
 __attribute__((naked)) void trap_common() {
+    // Stack on entry: vector, error code, rip, cs, ...
     __asm__ __volatile__("test byte ptr [rsp + 24], 3\n\t"
                          "jz 1f\n\t"
                          "swapgs\n\t"
@@ -23,10 +26,10 @@ __attribute__((naked)) void trap_common() {
                          "push r14\n\t"
                          "push r15\n\t"
 
-                         "mov rdi, rsp\n\t" // Pass trapframe pointer in RDI
+                         "mov rdi, rsp\n\t" // struct trapframe *
                          "call trap_handler\n\t"
 
-                         ".global trap_return\n\t"
+                         ".global trap_return\n"
                          "trap_return:\n\t"
 
                          "pop r15\n\t"
@@ -45,7 +48,7 @@ __attribute__((naked)) void trap_common() {
                          "pop rcx\n\t"
                          "pop rax\n\t"
 
-                         "add rsp, 16\n\t" // Drop vector and error code
+                         "add rsp, 16\n\t" // drop vector and error code
                          "test byte ptr [rsp + 8], 3\n\t"
                          "jz 2f\n\t"
                          "swapgs\n\t"
@@ -67,7 +70,7 @@ __attribute__((naked)) void trap_common() {
     }
 
 // clang-format off
-#define TRAP_VECTOR_LIST(N, E) \
+#define TRAP_VECTOR_LIST(N, E)                                                 \
     N(0)   N(1)   N(2)   N(3)   N(4)   N(5)   N(6)   N(7)                  \
     E(8)   N(9)   E(10)  E(11)  E(12)  E(13)  E(14)  N(15)                 \
     N(16)  E(17)  N(18)  N(19)  N(20)  E(21)  N(22)  N(23)                 \

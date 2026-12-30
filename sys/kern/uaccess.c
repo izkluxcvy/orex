@@ -10,61 +10,69 @@
 #include "../mm/pmm.h"
 #include "pmap.h"
 
-static int user_range(const void *uaddr, size_t n) {
-    uintptr_t va = (uintptr_t)uaddr;
-    if (curthread->uaccess_kernel) {
-        return va + n >= va;
+static bool is_user_range(const void *uaddr, size_t n) {
+    if (n == 0) {
+        return true; // none of it is touched
     }
-    return va >= USER_BASE && va < USER_TOP && n <= USER_TOP - va;
+    uintptr_t vaddr = (uintptr_t)uaddr;
+    if (curthread->uaccess_kernel) {
+        // a kernel buffer, handed to file ops as user's
+        return vaddr + n >= vaddr;
+    }
+    return vaddr >= USER_BASE && vaddr < USER_TOP && n <= USER_TOP - vaddr;
 }
 
-int uaccess_prepare(const void *uaddr, size_t n, int write) {
-    if (!user_range(uaddr, n)) {
+// Faults the range in ahead, where a sleep is allowed.
+int uaccess_fault_in(const void *uaddr, size_t n, bool write) {
+    if (!is_user_range(uaddr, n)) {
         return -EFAULT;
     }
     if (curthread->uaccess_kernel && (uintptr_t)uaddr >= USER_TOP) {
         return 0;
     }
-    uintptr_t    va = (uintptr_t)uaddr;
-    struct proc *p  = curthread->proc;
-    for (uintptr_t pg = va & ~(PAGE_SIZE - 1); pg < va + n; pg += PAGE_SIZE) {
-        if (!pmap_user_accesible(pg, 1, write) &&
-            vm_fault(p ? p->vm : nullptr, pg, write ? PROT_WRITE : PROT_READ) !=
-                0) {
+    uintptr_t end = (uintptr_t)uaddr + n;
+    int access = write ? PROT_WRITE : PROT_READ;
+    struct vmspace *vm = curthread->proc ? curthread->proc->vm : nullptr;
+    for (uintptr_t page = page_round_down((uintptr_t)uaddr); page < end;
+         page += PAGE_SIZE) {
+        if (!pmap_is_user_accessible(page, 1, write) &&
+            vm_fault(vm, page, access) != 0) {
             return -EFAULT;
         }
     }
     return 0;
 }
 
-int copy_from_user(void *dst, const void *usrc, size_t n) {
-    if (!user_range(usrc, n)) {
+int copy_from_user(void *dest, const void *usrc, size_t n) {
+    if (!is_user_range(usrc, n)) {
         return -EFAULT;
     }
-    return __uaccess_copy(dst, usrc, n) ? -EFAULT : 0;
+    return __uaccess_copy(dest, usrc, n) ? -EFAULT : 0;
 }
 
 int copy_to_user(void *udst, const void *src, size_t n) {
-    if (!user_range(udst, n)) {
+    if (!is_user_range(udst, n)) {
         return -EFAULT;
     }
     return __uaccess_copy(udst, src, n) ? -EFAULT : 0;
 }
 
-long copy_string_from_user(char *dst, const char *usrc, size_t max) {
-    for (size_t i = 0; i < max;) {
-        uintptr_t p     = (uintptr_t)(usrc + i);
-        size_t    chunk = PAGE_SIZE - (p & (PAGE_SIZE - 1));
-        if (chunk > max - i) {
-            chunk = max - i;
-        }
-        if (!user_range(usrc + i, chunk) ||
-            __uaccess_copy(dst + i, usrc + i, chunk) != 0) {
+// A page at a time, as the bytes past the string may not be mapped.
+long copy_string_from_user(char *dest, const char *usrc, size_t max_size) {
+    size_t copied = 0;
+    while (copied < max_size) {
+        // Copy up to the end of the page
+        size_t page_left = PAGE_SIZE - (uintptr_t)(usrc + copied) % PAGE_SIZE;
+        size_t chunk =
+            page_left < max_size - copied ? page_left : max_size - copied;
+        if (copy_from_user(dest + copied, usrc + copied, chunk) != 0) {
             return -EFAULT;
         }
-        for (size_t k = 0; k < chunk; k++, i++) {
-            if (!dst[i]) {
-                return (long)i;
+
+        // Look for the string's end in what came
+        for (size_t end = copied + chunk; copied < end; copied++) {
+            if (!dest[copied]) {
+                return copied;
             }
         }
     }

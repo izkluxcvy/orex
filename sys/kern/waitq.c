@@ -7,83 +7,88 @@
 #include <thread.h>
 #include <waitq.h>
 
-void waitq_init(struct waitq *wq) {
-    wq->head = nullptr;
-    wq->tail = nullptr;
+void waitq_init(struct waitq *wait_queue) {
+    wait_queue->head = nullptr;
+    wait_queue->tail = nullptr;
 }
 
-void waitq_remove(struct waitq *wq, struct thread *t) {
-    if (t->prev) {
-        t->prev->next = t->next;
+void waitq_remove(struct waitq *wait_queue, struct thread *thread) {
+    if (thread->prev) {
+        thread->prev->next = thread->next;
     } else {
-        wq->head = t->next;
+        wait_queue->head = thread->next;
     }
-    if (t->next) {
-        t->next->prev = t->prev;
+    if (thread->next) {
+        thread->next->prev = thread->prev;
     } else {
-        wq->tail = t->prev;
+        wait_queue->tail = thread->prev;
     }
-    t->next = nullptr;
-    t->prev = nullptr;
+    thread->next = nullptr;
+    thread->prev = nullptr;
 }
 
-void waitq_sleep(struct waitq *wq) {
-    struct thread *t = curthread;
+void waitq_sleep(struct waitq *wait_queue) {
+    struct thread *thread = curthread;
 
-    if (!t->sleep_wq) {
-        t->wchan = (uintptr_t)__builtin_return_address(0);
+    // Note where it sleeps, for ps
+    if (!thread->sleep_queue) {
+        thread->wchan = (uintptr_t)__builtin_return_address(0);
     }
 
-    t->state = THREAD_BLOCKED;
-    t->next = nullptr;
-    t->prev = wq->tail;
-    if (wq->tail) {
-        wq->tail->next = t;
+    // Put it at the queue's tail
+    thread->state = THREAD_BLOCKED;
+    thread->next = nullptr;
+    thread->prev = wait_queue->tail;
+
+    if (wait_queue->tail) {
+        wait_queue->tail->next = thread;
     } else {
-        wq->head = t;
+        wait_queue->head = thread;
     }
-    wq->tail = t;
+    wait_queue->tail = thread;
 
+    // Let others run until a wakeup
     schedule();
 }
 
-int waitq_sleep_intr(struct waitq *wq) {
-    if (signal_pending()) {
+int waitq_sleep_intr(struct waitq *wait_queue) {
+    if (signal_is_pending()) {
         return -EINTR;
     }
-    curthread->sleep_wq = wq;
+    curthread->sleep_queue = wait_queue;
     curthread->wchan = (uintptr_t)__builtin_return_address(0);
-    waitq_sleep(wq);
-    curthread->sleep_wq = nullptr;
-    return signal_pending() ? -EINTR : 0;
+    waitq_sleep(wait_queue);
+    curthread->sleep_queue = nullptr;
+    return signal_is_pending() ? -EINTR : 0;
 }
 
-static struct thread *waitq_take_highest(struct waitq *wq) {
-    struct thread *best = wq->head;
+static struct thread *take_highest(struct waitq *wait_queue) {
+    struct thread *best = wait_queue->head;
     if (!best) {
         return nullptr;
     }
-    for (struct thread *t = best->next; t; t = t->next) {
-        if (t->priority > best->priority) {
-            best = t;
+
+    for (struct thread *thread = best->next; thread; thread = thread->next) {
+        if (thread->priority > best->priority) {
+            best = thread;
         }
     }
 
-    waitq_remove(wq, best);
+    waitq_remove(wait_queue, best);
     return best;
 }
 
-void waitq_wakeup_one(struct waitq *wq) {
-    struct thread *t = waitq_take_highest(wq);
-    if (t) {
-        sched_enqueue(t);
+void waitq_wakeup_one(struct waitq *wait_queue) {
+    struct thread *thread = take_highest(wait_queue);
+    if (thread) {
+        sched_enqueue(thread);
     }
 }
 
-void waitq_wakeup_all(struct waitq *wq) {
-    while (wq->head) {
-        struct thread *t = wq->head;
-        waitq_remove(wq, t);
-        sched_enqueue(t);
+void waitq_wakeup_all(struct waitq *wait_queue) {
+    while (wait_queue->head) {
+        struct thread *thread = wait_queue->head;
+        waitq_remove(wait_queue, thread);
+        sched_enqueue(thread);
     }
 }

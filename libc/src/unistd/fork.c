@@ -43,7 +43,7 @@ pid_t _Fork() {
     if (pid == 0) {
         struct pthread *self = __pthread_self();
         self->tid = (int)__syscall1(SYS_set_tid_address, (long)&self->tid);
-        __pthread_robust_init(self);
+        __pthread_init_robust(self);
         __libc_threads.threads_minus_1 = 0;
     }
     return (pid_t)__check_syscall(pid);
@@ -62,7 +62,7 @@ pid_t fork() {
     if (pid == 0) {
         struct pthread *self = __pthread_self();
         self->tid = (int)__syscall1(SYS_set_tid_address, (long)&self->tid);
-        __pthread_robust_init(self);
+        __pthread_init_robust(self);
         __libc_threads.threads_minus_1 = 0;
         __malloc_fork(2);
         __stdio_fork_child();

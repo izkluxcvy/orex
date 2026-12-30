@@ -17,36 +17,48 @@ void ps2kbd_init();
 
 static volatile uint64_t ticks;
 
-static void timer_handler(struct trapframe *tf) {
+static void timer_handle_irq(struct trapframe *frame) {
     if (curcpu()->id == 0) {
         ticks++;
     }
-    time_tick(tf->cs & 3);
-    sched_tick();
+    time_handle_tick(frame->cs & 3);
+    sched_handle_tick();
 }
 
-uint64_t machdep_ticks() { return ticks; }
-uint64_t machdep_cycles() { return rdtsc(); }
-uint64_t machdep_cycles_hz() { return tsc_hz; }
+uint64_t machdep_get_ticks() { return ticks; }
+uint64_t machdep_read_cycles() { return rdtsc(); }
+uint64_t machdep_get_cycles_hz() { return tsc_hz; }
 
-static bool rdseed_ok, rdrand_ok;
+static bool has_rdseed, has_rdrand;
 
-const char *machdep_hwrng_probe(int *bits) {
-    rdrand_ok = (cpuid(1).c >> 30) & 1;
-    rdseed_ok = cpuid(0).a >= 7 && (cpuid(7).b >> 18) & 1;
-    *bits = rdseed_ok ? 64 : 32;
-    return rdseed_ok ? "rdseed" : rdrand_ok ? "rdrand" : "none";
+// RDSEED's words are entropy; RDRAND's come from a DRBG, credited at half.
+const char *machdep_find_random_source(int *bits_per_word) {
+    has_rdrand = cpuid(1).ecx >> 30 & 1;
+    has_rdseed = cpuid(0).eax >= 7 && (cpuid(7).ebx >> 18 & 1);
+    if (has_rdseed) {
+        *bits_per_word = 64;
+        return "rdseed";
+    }
+    if (has_rdrand) {
+        *bits_per_word = 32;
+        return "rdrand";
+    }
+    *bits_per_word = 0;
+    return "none";
 }
 
-bool machdep_hwrng(uint64_t *v) {
-    for (int i = 0; i < 10; i++) {
-        unsigned char ok = 0;
-        if (rdseed_ok) {
-            __asm__ __volatile__("rdseed %0; setc %1" : "=r"(*v), "=qm"(ok));
-        } else if (rdrand_ok) {
-            __asm__ __volatile__("rdrand %0; setc %1" : "=r"(*v), "=qm"(ok));
+bool machdep_read_random(uint64_t *word) {
+    // it may be out of numbers for a moment
+    for (int tries = 0; tries < 10; tries++) {
+        bool is_valid = false;
+        if (has_rdseed) {
+            __asm__ __volatile__("rdseed %0; setc %1"
+                                 : "=r"(*word), "=qm"(is_valid));
+        } else if (has_rdrand) {
+            __asm__ __volatile__("rdrand %0; setc %1"
+                                 : "=r"(*word), "=qm"(is_valid));
         }
-        if (ok) {
+        if (is_valid) {
             return true;
         }
     }
@@ -65,12 +77,12 @@ void machdep_init() {
 void machdep_init_late() {
     irq_init();
     apic_init();
-    irq_register(IRQ_VECTOR_TIMER, timer_handler);
-    apic_timer_init(TICK_HZ);
+    irq_register(IRQ_VECTOR_TIMER, timer_handle_irq);
+    apic_init_timer(TICK_HZ);
     ioapic_init();
     ps2kbd_init();
     serial_init_late();
 
-    __asm__ __volatile__("sti");
+    irq_enable();
     printf("machdep: interrupts enabled\n");
 }
