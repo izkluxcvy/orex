@@ -226,7 +226,7 @@ struct vobj *vfs_vobj(struct vnode *vn);
 int vfs_chdir(struct vnode *dir);
 long vfs_getcwd(char *buf, size_t size);
 
-int vfs_permission(struct vnode *vn, int mask, int real);
+int vfs_check_permission(struct vnode *vn, int mask, int real);
 
 #define VFS_ATIME 1
 #define VFS_MTIME 2

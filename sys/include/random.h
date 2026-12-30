@@ -6,7 +6,7 @@ void random_init();
 void random_fill(void *out, size_t n);
 void random_add(const void *data, size_t n, int bits);
 void random_irq(unsigned vector);
-bool random_seeded();
+bool random_is_seeded();
 
 int random_wait(bool nonblock);
 

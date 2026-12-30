@@ -89,7 +89,7 @@ int main(int argc, char **argv) {
             break;
         case 'w': {
             const char *e;
-            width = parse_num(optarg, 1, 0x7fffffff, &e);
+            width = parse_number(optarg, 1, 0x7fffffff, &e);
             if (e) {
                 errx(1, "%s: bad width", optarg);
             }

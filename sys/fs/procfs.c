@@ -4,6 +4,7 @@
 #include <blk.h>
 #include <cmdline.h>
 #include <errno.h>
+#include <ipc.h>
 #include <kbuf.h>
 #include <kmalloc.h>
 #include <kstring.h>
@@ -370,10 +371,6 @@ static void write_process_file(struct kbuf *buf, uint64_t ino) {
     spin_unlock_irqrestore(&sched_lock, flags);
 }
 
-// --- the system's files ------------------------------------------------------
-
-// As Linux has it: a disk and a partition have different major numbers, and
-// blocks are 1 KiB.
 static void write_partitions(struct kbuf *buf) {
     kbuf_printf(buf, "major minor  #blocks  name\n\n");
     const struct blkdev *dev;
@@ -412,6 +409,15 @@ static void write_file(struct kbuf *buf, uint64_t ino) {
         break;
     case PARTITIONS_INO:
         write_partitions(buf);
+        break;
+    case SHM_INO:
+        ipc_report_segments(buf);
+        break;
+    case SEM_INO:
+        ipc_report_semaphores(buf);
+        break;
+    case MSG_INO:
+        ipc_report_messages(buf);
         break;
     }
 }

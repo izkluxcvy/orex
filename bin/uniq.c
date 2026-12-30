@@ -30,7 +30,7 @@ static const char *key(const char *s, size_t *len) {
 
 static long number(const char *s) {
     const char *e;
-    long n = parse_num(s, 0, 0x7fffffff, &e);
+    long n = parse_number(s, 0, 0x7fffffff, &e);
     if (e) {
         errx(1, "%s: bad number", s);
     }

@@ -24,7 +24,7 @@ int main(int argc, char **argv) {
             break;
         case 'n': {
             const char *e;
-            incr = parse_num(optarg, -1000, 1000, &e);
+            incr = parse_number(optarg, -1000, 1000, &e);
             if (e) {
                 errx(1, "%s: bad increment", optarg);
             }
@@ -46,7 +46,7 @@ int main(int argc, char **argv) {
     for (int i = optind; i < argc; i++) {
         // The ID, or a user's name
         const char *e;
-        id_t id = parse_num(argv[i], 0, INT_MAX, &e);
+        id_t id = parse_number(argv[i], 0, INT_MAX, &e);
         if (e && which == PRIO_USER) {
             struct passwd *pw = getpwnam(argv[i]);
             if (!pw) {

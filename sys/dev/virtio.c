@@ -3,7 +3,6 @@
 
 #include <errno.h>
 #include <kmalloc.h>
-#include <memset.h>
 #include <printf.h>
 #include <virtio.h>
 
@@ -11,240 +10,337 @@
 #include "irq.h"
 #include "pmap.h"
 
-#define CAP_VENDOR     0x09
-#define CAP_CFG_TYPE   3
-#define CAP_BAR        4
-#define CAP_OFFSET     8
-#define CAP_LENGTH     12
-#define CAP_NOTIFY_MUL 16
-#define CFG_COMMON     1
-#define CFG_NOTIFY     2
-#define CFG_ISR        3
-#define CFG_DEVICE     4
+// The PCI capability: its fields by offset, and the windows on the registers it
+// can describe.
+#define CAP_VENDOR            0x09
+#define CAP_WINDOW_TYPE       3
+#define CAP_BAR               4
+#define CAP_OFFSET            8
+#define CAP_LENGTH            12
+#define CAP_NOTIFY_MULTIPLIER 16
 
-#define C_DFSELECT 0x00
-#define C_DF       0x04
-#define C_GFSELECT 0x08
-#define C_GF       0x0c
-#define C_MSIX     0x10
-#define C_NUMQ     0x12
-#define C_STATUS   0x14
-#define C_Q_SELECT 0x16
-#define C_Q_SIZE   0x18
-#define C_Q_MSIX   0x1a
-#define C_Q_ENABLE 0x1c
-#define C_Q_NOFF   0x1e
-#define C_Q_DESC   0x20
-#define C_Q_DRIVER 0x28
-#define C_Q_DEVICE 0x30
+#define WINDOW_COMMON 1
+#define WINDOW_NOTIFY 2
+#define WINDOW_ISR    3
+#define WINDOW_DEVICE 4
 
-#define S_ACKNOWLEDGE 1
-#define S_DRIVER      2
-#define S_DRIVER_OK   4
-#define S_FEATURES_OK 8
-#define S_FAILED      128
+// The common configuration's registers, by offset.
+#define COMMON_DEVICE_FEATURE_SELECT 0x00
+#define COMMON_DEVICE_FEATURES       0x04
+#define COMMON_DRIVER_FEATURE_SELECT 0x08
+#define COMMON_DRIVER_FEATURES       0x0c
+#define COMMON_CONFIG_VECTOR         0x10
+#define COMMON_STATUS                0x14
+#define COMMON_QUEUE_SELECT          0x16
+#define COMMON_QUEUE_SIZE            0x18
+#define COMMON_QUEUE_VECTOR          0x1a
+#define COMMON_QUEUE_ENABLE          0x1c
+#define COMMON_QUEUE_NOTIFY_OFFSET   0x1e
+#define COMMON_QUEUE_DESC            0x20
+#define COMMON_QUEUE_AVAIL           0x28
+#define COMMON_QUEUE_USED            0x30
 
-#define DESC_NEXT  1
-#define DESC_WRITE 2
-#define NO_VECTOR  0xffff
-#define MAX_QSIZE  256
+#define STATUS_ACKNOWLEDGE 1
+#define STATUS_DRIVER      2
+#define STATUS_DRIVER_OK   4
+#define STATUS_FEATURES_OK 8
+#define STATUS_FAILED      128
 
-#define R8(p, o)  (*(volatile uint8_t *)((p) + (o)))
-#define R16(p, o) (*(volatile uint16_t *)((p) + (o)))
-#define R32(p, o) (*(volatile uint32_t *)((p) + (o)))
+#define RESET_TRIES 1000000
 
-static struct virtq *by_vector[256];
+#define DESC_NEXT      1
+#define DESC_WRITE     2
+#define NO_VECTOR      0xffff
+#define MAX_QUEUE_SIZE 256 // a page of descriptors
 
-static void write64(volatile uint8_t *p, unsigned off, uint64_t v) {
-    R32(p, off)     = (uint32_t)v;
-    R32(p, off + 4) = (uint32_t)(v >> 32);
+// A register, to read or to assign to.
+#define REG8(base, offset)  (*(volatile uint8_t *)((base) + (offset)))
+#define REG16(base, offset) (*(volatile uint16_t *)((base) + (offset)))
+#define REG32(base, offset) (*(volatile uint32_t *)((base) + (offset)))
+
+static struct virtq *queue_by_vector[256];
+
+// As two halves, as the spec allows.
+static void write_reg64(volatile uint8_t *base, unsigned offset,
+                        uint64_t value) {
+    REG32(base, offset) = (uint32_t)value;
+    REG32(base, offset + 4) = value >> 32;
 }
 
-static volatile uint8_t *map_cap(struct pci_dev *pci, uint8_t cap,
-                                 size_t *len) {
-    uint8_t  bar = pci_read8(pci, cap + CAP_BAR);
-    uint32_t off = pci_read32(pci, cap + CAP_OFFSET);
-    uint32_t n   = pci_read32(pci, cap + CAP_LENGTH);
-    if (len) {
-        *len = n;
-    }
-    return n ? pci_map_bar(pci, bar, off, n) : nullptr;
+static volatile uint8_t *map_window(struct pci_dev *pci, uint8_t cap) {
+    uint8_t bar = pci_read8(pci, cap + CAP_BAR);
+    uint32_t offset = pci_read32(pci, cap + CAP_OFFSET);
+    uint32_t len = pci_read32(pci, cap + CAP_LENGTH);
+    return len ? pci_map_bar(pci, bar, offset, len) : nullptr;
 }
 
-int virtio_open(struct pci_dev *pci, struct virtio_dev *vd) {
-    *vd = (struct virtio_dev){.pci = pci};
+// Maps the windows its capabilities describe: the first of each type that can
+// be mapped.
+static void map_windows(struct virtio_dev *dev) {
+    struct pci_dev *pci = dev->pci;
     for (uint8_t cap = pci_find_cap(pci, CAP_VENDOR, 0); cap;
-         cap         = pci_find_cap(pci, CAP_VENDOR, cap)) {
-        switch (pci_read8(pci, cap + CAP_CFG_TYPE)) {
-        case CFG_COMMON:
-            vd->common = vd->common ? vd->common : map_cap(pci, cap, nullptr);
+         cap = pci_find_cap(pci, CAP_VENDOR, cap)) {
+        // Choose the pointer to fill in
+        volatile uint8_t **window;
+        uint8_t type = pci_read8(pci, cap + CAP_WINDOW_TYPE);
+        switch (type) {
+        case WINDOW_COMMON:
+            window = &dev->common;
             break;
-        case CFG_NOTIFY:
-            if (!vd->notify) {
-                vd->notify     = map_cap(pci, cap, nullptr);
-                vd->notify_mul = pci_read32(pci, cap + CAP_NOTIFY_MUL);
-            }
+        case WINDOW_NOTIFY:
+            window = &dev->notify;
             break;
-        case CFG_ISR:
-            vd->isr = vd->isr ? vd->isr : map_cap(pci, cap, nullptr);
+        case WINDOW_ISR:
+            window = &dev->isr;
             break;
-        case CFG_DEVICE:
-            vd->config = vd->config ? vd->config : map_cap(pci, cap, nullptr);
+        case WINDOW_DEVICE:
+            window = &dev->config;
             break;
+        default:
+            continue;
+        }
+
+        // Map it, unless an earlier one did
+        if (*window) {
+            continue;
+        }
+        *window = map_window(pci, cap);
+        if (type == WINDOW_NOTIFY) {
+            dev->notify_multiplier =
+                pci_read32(pci, cap + CAP_NOTIFY_MULTIPLIER);
         }
     }
-    if (!vd->common || !vd->notify) {
-        return -ENODEV;
+}
+
+int virtio_open(struct pci_dev *pci, struct virtio_dev *dev) {
+    // Map its windows
+    *dev = (struct virtio_dev){.pci = pci};
+    map_windows(dev);
+    if (!dev->common || !dev->notify) {
+        return -ENODEV; // not a modern device
     }
+
+    // Reset it, and wait for that
     pci_enable(pci);
-    R8(vd->common, C_STATUS) = 0;
-    for (int i = 0; i < 1000000 && R8(vd->common, C_STATUS); i++) {
+    REG8(dev->common, COMMON_STATUS) = 0;
+    for (int i = 0; i < RESET_TRIES && REG8(dev->common, COMMON_STATUS); i++) {
     }
-    R8(vd->common, C_STATUS) = S_ACKNOWLEDGE;
-    R8(vd->common, C_STATUS) = S_ACKNOWLEDGE | S_DRIVER;
+
+    // Say that we know it, then that we can drive it
+    REG8(dev->common, COMMON_STATUS) = STATUS_ACKNOWLEDGE;
+    REG8(dev->common, COMMON_STATUS) = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
     return 0;
 }
 
-int virtio_features(struct virtio_dev *vd, uint64_t wanted, uint64_t *got) {
-    R32(vd->common, C_DFSELECT) = 0;
-    uint64_t have               = R32(vd->common, C_DF);
-    R32(vd->common, C_DFSELECT) = 1;
-    have |= (uint64_t)R32(vd->common, C_DF) << 32;
-    uint64_t use = have & (wanted | VIRTIO_F_VERSION_1);
-    if (!(use & VIRTIO_F_VERSION_1)) {
+// The feature bits are 64, seen 32 at a time: a select register says which
+// half.
+static uint64_t read_offered_features(struct virtio_dev *dev) {
+    REG32(dev->common, COMMON_DEVICE_FEATURE_SELECT) = 0;
+    uint64_t features = REG32(dev->common, COMMON_DEVICE_FEATURES);
+    REG32(dev->common, COMMON_DEVICE_FEATURE_SELECT) = 1;
+    return features | (uint64_t)REG32(dev->common, COMMON_DEVICE_FEATURES)
+                          << 32;
+}
+
+static void write_chosen_features(struct virtio_dev *dev, uint64_t features) {
+    REG32(dev->common, COMMON_DRIVER_FEATURE_SELECT) = 0;
+    REG32(dev->common, COMMON_DRIVER_FEATURES) = (uint32_t)features;
+    REG32(dev->common, COMMON_DRIVER_FEATURE_SELECT) = 1;
+    REG32(dev->common, COMMON_DRIVER_FEATURES) = features >> 32;
+}
+
+int virtio_negotiate_features(struct virtio_dev *dev, uint64_t wanted,
+                              uint64_t *agreed) {
+    // Choose from what it offers; VERSION_1 is a must
+    uint64_t chosen =
+        read_offered_features(dev) & (wanted | VIRTIO_F_VERSION_1);
+    if (!(chosen & VIRTIO_F_VERSION_1)) {
+        virtio_set_failed(dev);
         return -ENODEV;
     }
-    R32(vd->common, C_GFSELECT) = 0;
-    R32(vd->common, C_GF)       = (uint32_t)use;
-    R32(vd->common, C_GFSELECT) = 1;
-    R32(vd->common, C_GF)       = (uint32_t)(use >> 32);
-    R8(vd->common, C_STATUS) |= S_FEATURES_OK;
-    if (!(R8(vd->common, C_STATUS) & S_FEATURES_OK)) {
-        return -ENODEV;
+
+    // Tell it; does it agree?
+    write_chosen_features(dev, chosen);
+    REG8(dev->common, COMMON_STATUS) |= STATUS_FEATURES_OK;
+    if (!(REG8(dev->common, COMMON_STATUS) & STATUS_FEATURES_OK)) {
+        virtio_set_failed(dev);
+        return -ENODEV; // refused
     }
-    *got = use;
+    *agreed = chosen;
     return 0;
 }
 
-static void on_interrupt(struct trapframe *tf) {
-    struct virtq *q = by_vector[tf->vector & 0xff];
-    if (q && q->done) {
-        q->done(q);
+static void handle_irq(struct trapframe *frame) {
+    struct virtq *queue = queue_by_vector[frame->vector & 0xff];
+    if (queue && queue->handle_used) {
+        queue->handle_used(queue);
     }
 }
 
-static void *page() {
-    uintptr_t pa = pmm_alloc_page();
-    if (!pa) {
-        return nullptr;
-    }
-    memset(phys_to_virt(pa), 0, PAGE_SIZE);
-    return phys_to_virt(pa);
+// A zeroed page, by its direct-map address.
+static void *alloc_page() {
+    uintptr_t paddr = pmm_alloc_page();
+    return paddr ? phys_to_virt(paddr) : nullptr;
 }
 
-int virtq_setup(struct virtio_dev *vd, struct virtq *q, uint16_t index,
-                void (*done)(struct virtq *q), void *priv) {
-    R16(vd->common, C_Q_SELECT) = index;
-    uint16_t size               = R16(vd->common, C_Q_SIZE);
+// The three arrays the device shares, and our own records of the chains.
+static int alloc_arrays(struct virtq *queue) {
+    queue->desc = alloc_page();
+    queue->avail = alloc_page();
+    queue->used = alloc_page();
+    queue->cookies = kmalloc(queue->size * sizeof(*queue->cookies));
+    queue->chain_lengths = kmalloc(queue->size * sizeof(*queue->chain_lengths));
+    if (!queue->desc || !queue->avail || !queue->used || !queue->cookies ||
+        !queue->chain_lengths) {
+        return -ENOMEM;
+    }
+
+    // Put every descriptor on the free list
+    for (uint16_t i = 0; i < queue->size; i++) {
+        queue->desc[i].next = i + 1;
+    }
+    queue->free_count = queue->size;
+    return 0;
+}
+
+// An interrupt of its own for the queue; polled if there is none to have.
+static void route_interrupt(struct virtq *queue) {
+    // Ask for a vector, and point the device's message at it
+    struct virtio_dev *dev = queue->dev;
+    uint8_t vector = irq_alloc_vector();
+    queue->polled = true;
+    if (vector && pci_route_msix(dev->pci, queue->index, vector) == 0) {
+        queue_by_vector[vector] = queue;
+        irq_register(vector, handle_irq);
+
+        // Tell the device which message is this queue's: it may refuse
+        REG16(dev->common, COMMON_QUEUE_VECTOR) = queue->index;
+        queue->polled = REG16(dev->common, COMMON_QUEUE_VECTOR) != queue->index;
+    }
+
+    // No interrupt: say so
+    if (queue->polled) {
+        REG16(dev->common, COMMON_QUEUE_VECTOR) = NO_VECTOR;
+    }
+    REG16(dev->common, COMMON_CONFIG_VECTOR) =
+        NO_VECTOR; // nor for changes of configuration
+}
+
+int virtq_init(struct virtio_dev *dev, struct virtq *queue, uint16_t index,
+               void (*handle_used)(struct virtq *queue), void *priv) {
+    // Choose the queue; ask how big it may be
+    REG16(dev->common, COMMON_QUEUE_SELECT) = index;
+    uint16_t size = REG16(dev->common, COMMON_QUEUE_SIZE);
     if (!size) {
         return -ENODEV;
     }
-    size = size > MAX_QSIZE ? MAX_QSIZE : size;
-    *q   = (struct virtq){
-        .vd = vd, .index = index, .size = size, .done = done, .priv = priv};
-    spin_lock_init(&q->lock, "virtq");
-    q->desc      = page();
-    q->avail     = page();
-    q->used      = page();
-    q->cookie    = kmalloc(size * sizeof(*q->cookie));
-    q->chain_len = kmalloc(size * sizeof(*q->chain_len));
-    if (!q->desc || !q->avail || !q->used || !q->cookie || !q->chain_len) {
-        return -ENOMEM;
-    }
-    for (uint16_t i = 0; i < size; i++) {
-        q->desc[i].next = (uint16_t)(i + 1);
-    }
-    q->num_free = size;
-    q->notify   = (volatile uint16_t *)(vd->notify + R16(vd->common, C_Q_NOFF) *
-                                                         vd->notify_mul);
+    size = size > MAX_QUEUE_SIZE ? MAX_QUEUE_SIZE
+                                 : size; // a power of two either way
 
-    uint8_t vector = irq_alloc_vector();
-    q->polled      = 1;
-    if (vector && pci_msix_route(vd->pci, index, vector) == 0) {
-        by_vector[vector] = q;
-        irq_register(vector, on_interrupt);
-        R16(vd->common, C_Q_MSIX) = index;
-        q->polled                 = R16(vd->common, C_Q_MSIX) != index;
+    // Set up our side of it
+    *queue = (struct virtq){.dev = dev,
+                            .index = index,
+                            .size = size,
+                            .handle_used = handle_used,
+                            .priv = priv};
+    spin_lock_init(&queue->lock, "virtq");
+    int err = alloc_arrays(queue);
+    if (err) {
+        return err;
     }
-    if (q->polled) {
-        R16(vd->common, C_Q_MSIX) = NO_VECTOR;
-    }
-    R16(vd->common, C_MSIX)   = NO_VECTOR;
-    R16(vd->common, C_Q_SIZE) = size;
-    write64(vd->common, C_Q_DESC, kvirt_to_phys(q->desc));
-    write64(vd->common, C_Q_DRIVER, kvirt_to_phys(q->avail));
-    write64(vd->common, C_Q_DEVICE, kvirt_to_phys(q->used));
-    R16(vd->common, C_Q_ENABLE) = 1;
+
+    // Find where to notify it; get it an interrupt
+    uint16_t notify_offset = REG16(dev->common, COMMON_QUEUE_NOTIFY_OFFSET);
+    queue->notify =
+        (volatile uint16_t *)(dev->notify +
+                              notify_offset * dev->notify_multiplier);
+    route_interrupt(queue);
+
+    // Tell the device where the arrays are; turn the queue on
+    REG16(dev->common, COMMON_QUEUE_SIZE) = size;
+    write_reg64(dev->common, COMMON_QUEUE_DESC, kvirt_to_phys(queue->desc));
+    write_reg64(dev->common, COMMON_QUEUE_AVAIL, kvirt_to_phys(queue->avail));
+    write_reg64(dev->common, COMMON_QUEUE_USED, kvirt_to_phys(queue->used));
+    REG16(dev->common, COMMON_QUEUE_ENABLE) = 1;
     return 0;
 }
 
-void virtio_ready(struct virtio_dev *vd) {
-    R8(vd->common, C_STATUS) |= S_DRIVER_OK;
+void virtio_set_ready(struct virtio_dev *dev) {
+    REG8(dev->common, COMMON_STATUS) |= STATUS_DRIVER_OK;
 }
-void virtio_fail(struct virtio_dev *vd) {
-    R8(vd->common, C_STATUS) |= S_FAILED;
+void virtio_set_failed(struct virtio_dev *dev) {
+    REG8(dev->common, COMMON_STATUS) |= STATUS_FAILED;
 }
 
-int virtq_add(struct virtq *q, const struct vq_buf *b, int n, void *cookie) {
-    uint64_t fl = spin_lock_irqsave(&q->lock);
-    if (n <= 0 || n > q->num_free) {
-        spin_unlock_irqrestore(&q->lock, fl);
+int virtq_add(struct virtq *queue, const struct vq_buf *bufs, int count,
+              void *cookie) {
+    // Check there is room for as many descriptors
+    uint64_t flags = spin_lock_irqsave(&queue->lock);
+    if (count <= 0 || count > queue->free_count) {
+        spin_unlock_irqrestore(&queue->lock, flags);
         return -ENOSPC;
     }
-    uint16_t head = q->free_head, at = head;
-    for (int i = 0; i < n; i++) {
-        struct vq_desc *d = &q->desc[at];
-        d->addr           = b[i].pa;
-        d->len            = b[i].len;
-        d->flags          = (uint16_t)((b[i].write ? DESC_WRITE : 0) |
-                                       (i + 1 < n ? DESC_NEXT : 0));
-        at                = i + 1 < n ? d->next : at;
+
+    // Chain them from the free list: each one's next is already the one to use
+    // after it
+    uint16_t head = queue->free_head, index = head;
+    for (int i = 0; i < count; i++) {
+        struct vq_desc *desc = &queue->desc[index];
+        desc->addr = bufs[i].paddr;
+        desc->len = bufs[i].len;
+        desc->flags =
+            (bufs[i].write ? DESC_WRITE : 0) | (i + 1 < count ? DESC_NEXT : 0);
+        index = desc->next;
     }
-    q->free_head = q->desc[at].next;
-    q->num_free -= (uint16_t)n;
-    q->cookie[head]                         = cookie;
-    q->chain_len[head]                      = (uint16_t)n;
-    q->avail->ring[q->avail->idx % q->size] = head;
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    q->avail->idx++;
-    spin_unlock_irqrestore(&q->lock, fl);
+
+    // Cut them off the free list; remember the chain
+    queue->free_head = index;
+    queue->free_count -= (uint16_t)count;
+    queue->cookies[head] = cookie;
+    queue->chain_lengths[head] = count;
+
+    // Offer the head
+    queue->avail->ring[queue->avail->idx % queue->size] = head;
+    __atomic_thread_fence(
+        __ATOMIC_RELEASE); // the ring entry before the index the device reads
+    queue->avail->idx++;
+    spin_unlock_irqrestore(&queue->lock, flags);
     return 0;
 }
 
-void virtq_kick(struct virtq *q) {
+void virtq_kick(struct virtq *queue) {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    *q->notify = q->index;
+    *queue->notify = queue->index;
 }
 
-void *virtq_pop(struct virtq *q, uint32_t *len) {
-    uint64_t fl = spin_lock_irqsave(&q->lock);
-    if (q->last_used == __atomic_load_n(&q->used->idx, __ATOMIC_ACQUIRE)) {
-        spin_unlock_irqrestore(&q->lock, fl);
+void *virtq_pop(struct virtq *queue, uint32_t *len) {
+    // Check if anything is used
+    uint64_t flags = spin_lock_irqsave(&queue->lock);
+    if (queue->last_used ==
+        __atomic_load_n(&queue->used->idx, __ATOMIC_ACQUIRE)) {
+        spin_unlock_irqrestore(&queue->lock, flags);
         return nullptr;
     }
-    struct vq_used_elem e = q->used->ring[q->last_used % q->size];
-    q->last_used++;
-    uint16_t head = (uint16_t)e.id, last = head;
-    for (uint16_t i = 1; i < q->chain_len[head]; i++) {
-        last = q->desc[last].next;
+
+    // Take it
+    struct vq_used_elem used =
+        queue->used->ring[queue->last_used % queue->size];
+    queue->last_used++;
+
+    // Put its chain back on the free list
+    uint16_t head = used.id, last = head;
+    for (uint16_t i = 1; i < queue->chain_lengths[head]; i++) {
+        last = queue->desc[last].next;
     }
-    q->desc[last].next = q->free_head;
-    q->free_head       = head;
-    q->num_free += q->chain_len[head];
-    void *cookie = q->cookie[head];
-    spin_unlock_irqrestore(&q->lock, fl);
+    queue->desc[last].next = queue->free_head;
+    queue->free_head = head;
+    queue->free_count += queue->chain_lengths[head];
+
+    // Hand back the cookie
+    void *cookie = queue->cookies[head];
+    spin_unlock_irqrestore(&queue->lock, flags);
     if (len) {
-        *len = e.len;
+        *len = used.len;
     }
     return cookie;
 }

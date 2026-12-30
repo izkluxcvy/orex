@@ -7,6 +7,7 @@
 #include <exec.h>
 #include <fd.h>
 #include <futex.h>
+#include <ipc.h>
 #include <kmalloc.h>
 #include <ktime.h>
 #include <memcpy.h>
@@ -103,19 +104,19 @@ static long sys_openat(long dirfd, const char *upath, long flags, long mode) {
         return err;
     }
     f->flags &= O_STATUS;
-    int fd = fd_install(f, 0, fd_flags_of(flags));
+    int fd = fd_install(f, 0, open_to_fd_flags(flags));
     if (fd < 0) {
         file_unref(f);
     }
     return fd;
 }
 
-static void stat_file(struct file *f, struct stat *st) {
-    if (f->vnode) {
-        vfs_stat(f->vnode, st);
+static void fill_file_stat(struct file *file, struct stat *stat) {
+    if (file->vnode) {
+        vfs_stat(file->vnode, stat);
     } else {
-        memset(st, 0, sizeof(*st));
-        st->st_mode = f->ops->ioctl ? S_IFCHR | 0620 : S_IFIFO | 0600;
+        memset(stat, 0, sizeof(*stat));
+        stat->st_mode = file->ops->ioctl ? S_IFCHR | 0620 : S_IFIFO | 0600;
     }
 }
 
@@ -125,7 +126,7 @@ static long sys_fstat(long fd, struct stat *ust) {
         return -EBADF;
     }
     struct stat st;
-    stat_file(f, &st);
+    fill_file_stat(f, &st);
     return copy_to_user(ust, &st, sizeof(st));
 }
 
@@ -348,7 +349,7 @@ static long sys_truncate(const char *upath, long size) {
     }
     if (S_ISDIR(vn->mode)) {
         err = -EISDIR;
-    } else if ((err = vfs_permission(vn, W_OK, 0)) == 0) {
+    } else if ((err = vfs_check_permission(vn, W_OK, 0)) == 0) {
         err = vfs_truncate(vn, size);
     }
     vnode_put(vn);
@@ -1221,6 +1222,45 @@ long syscall_dispatch(long nr, long a0, long a1, long a2, long a3, long a4,
         return sys_pipe2((int *)a0, 0);
     case SYS_pipe2:
         return sys_pipe2((int *)a0, a1);
+    case SYS_shmget:
+        return sys_shmget(a0, a1, a2);
+    case SYS_shmat:
+        return sys_shmat(a0, a1, a2);
+    case SYS_shmdt:
+        return sys_shmdt(a0);
+    case SYS_shmctl:
+        return sys_shmctl(a0, a1, (void *)a2);
+    case SYS_semget:
+        return sys_semget(a0, a1, a2);
+    case SYS_semop:
+        return sys_semtimedop(a0, (const void *)a1, a2, nullptr);
+    case SYS_semtimedop:
+        return sys_semtimedop(a0, (const void *)a1, a2,
+                              (const struct k_timespec *)a3);
+    case SYS_semctl:
+        return sys_semctl(a0, a1, a2, a3);
+    case SYS_msgget:
+        return sys_msgget(a0, a1);
+    case SYS_msgsnd:
+        return sys_msgsnd(a0, (const void *)a1, a2, a3);
+    case SYS_msgrcv:
+        return sys_msgrcv(a0, (void *)a1, a2, a3, a4);
+    case SYS_msgctl:
+        return sys_msgctl(a0, a1, (void *)a2);
+    case SYS_mq_open:
+        return sys_mq_open((const char *)a0, a1, a2, (const void *)a3);
+    case SYS_mq_unlink:
+        return sys_mq_unlink((const char *)a0);
+    case SYS_mq_timedsend:
+        return sys_mq_timedsend(a0, (const void *)a1, a2, a3,
+                                (const struct k_timespec *)a4);
+    case SYS_mq_timedreceive:
+        return sys_mq_timedreceive(a0, (void *)a1, a2, (unsigned *)a3,
+                                   (const struct k_timespec *)a4);
+    case SYS_mq_notify:
+        return sys_mq_notify(a0, (const void *)a1);
+    case SYS_mq_getsetattr:
+        return sys_mq_getsetattr(a0, (const void *)a1, (void *)a2);
     case SYS_dup:
         return sys_dup(a0);
     case SYS_dup2:

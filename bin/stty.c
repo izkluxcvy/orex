@@ -295,7 +295,7 @@ int main(int argc, char **argv) {
             cc_t v;
             if (chars[k].index == VMIN || chars[k].index == VTIME) {
                 const char *e;
-                v = parse_num(next, 0, 255, &e);
+                v = parse_number(next, 0, 255, &e);
                 if (e) {
                     errx(1, "%s: bad value", next);
                 }
@@ -326,7 +326,7 @@ int main(int argc, char **argv) {
                 errx(1, "%s: no value, or no window size here", op);
             }
             const char *e;
-            unsigned short v = parse_num(next, 0, USHRT_MAX, &e);
+            unsigned short v = parse_number(next, 0, USHRT_MAX, &e);
             if (e) {
                 errx(1, "%s: bad value", next);
             }

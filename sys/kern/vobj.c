@@ -19,7 +19,7 @@
 #define LIMIT ((uint64_t)FAN * FAN * FAN)
 
 static struct spinlock obj_lock = {.name = "vobj"};
-static uint64_t        ndirty;
+static uint64_t ndirty;
 
 static void set_dirty(uintptr_t *s) {
     if (!(*s & VOBJ_DIRTY)) {
@@ -52,9 +52,9 @@ struct vobj *vobj_ref(struct vobj *o) {
 }
 
 void vobj_link(struct vobj *o, struct vm_area *a) {
-    uint64_t f  = spin_lock_irqsave(&obj_lock);
+    uint64_t f = spin_lock_irqsave(&obj_lock);
     a->obj_next = o->areas;
-    o->areas    = a;
+    o->areas = a;
     spin_unlock_irqrestore(&obj_lock, f);
 }
 
@@ -143,8 +143,8 @@ static void drop_page(struct vobj *o, uint64_t idx, uintptr_t *s, void *ctx) {
 }
 
 void vobj_put(struct vobj *o) {
-    uint64_t f    = spin_lock_irqsave(&obj_lock);
-    int      last = --o->refs == 0;
+    uint64_t f = spin_lock_irqsave(&obj_lock);
+    int last = --o->refs == 0;
     spin_unlock_irqrestore(&obj_lock, f);
     if (last) {
         if (o->backing && o->backing->nlink) {
@@ -158,8 +158,8 @@ void vobj_put(struct vobj *o) {
 
 uintptr_t vobj_lookup(struct vobj *o, uint64_t idx) {
     mutex_lock(&o->lock);
-    uintptr_t *s  = slot(o, idx, 0);
-    uintptr_t  pa = s ? *s & PMAP_ADDR : 0;
+    uintptr_t *s = slot(o, idx, 0);
+    uintptr_t pa = s ? *s & PMAP_ADDR : 0;
     mutex_unlock(&o->lock);
     return pa;
 }
@@ -180,9 +180,9 @@ int vobj_page(struct vobj *o, uint64_t idx, int dirty, uintptr_t *pa) {
         struct vnode *vn = o->backing;
         if (vn && idx * PAGE_SIZE < vn->size) {
             uint64_t left = vn->size - idx * PAGE_SIZE;
-            long     r    = vnode_read(vn, phys_to_virt(fresh),
-                                       left < PAGE_SIZE ? left : PAGE_SIZE,
-                                       idx * PAGE_SIZE);
+            long r = vnode_read(vn, phys_to_virt(fresh),
+                                left < PAGE_SIZE ? left : PAGE_SIZE,
+                                idx * PAGE_SIZE);
             if (r < 0) {
                 pmm_free_page(fresh);
                 return (int)r;
@@ -213,10 +213,10 @@ static int span(struct vobj *o, uint64_t off, size_t n, int make,
                 char *buf) {
     mutex_lock(&o->lock);
     for (size_t done = 0; done < n;) {
-        uint64_t   idx = (off + done) / PAGE_SIZE;
-        size_t     in  = (off + done) % PAGE_SIZE;
-        size_t     len = PAGE_SIZE - in < n - done ? PAGE_SIZE - in : n - done;
-        uintptr_t *s   = slot(o, idx, make);
+        uint64_t idx = (off + done) / PAGE_SIZE;
+        size_t in = (off + done) % PAGE_SIZE;
+        size_t len = PAGE_SIZE - in < n - done ? PAGE_SIZE - in : n - done;
+        uintptr_t *s = slot(o, idx, make);
         if (make && s && !*s) {
             *s = pmm_alloc_page();
         }
@@ -285,16 +285,16 @@ void vobj_truncate(struct vobj *o, uint64_t size) {
 }
 
 struct dirty_list {
-    uint64_t  *idx;
+    uint64_t *idx;
     uintptr_t *pa;
-    size_t     n, cap;
+    size_t n, cap;
 };
 
 static void note_dirty(struct vobj *o, uint64_t idx, uintptr_t *s, void *ctx) {
     (void)o;
     struct dirty_list *d = ctx;
     if ((*s & VOBJ_DIRTY) && d->n < d->cap) {
-        d->idx[d->n]  = idx;
+        d->idx[d->n] = idx;
         d->pa[d->n++] = *s & PMAP_ADDR;
         pmm_page_ref(*s & PMAP_ADDR);
     }
@@ -313,8 +313,8 @@ int vobj_sync(struct vobj *o) {
         return 0;
     }
     struct dirty_list d = {.cap = 4096};
-    d.idx               = kmalloc(d.cap * sizeof(*d.idx));
-    d.pa                = kmalloc(d.cap * sizeof(*d.pa));
+    d.idx = kmalloc(d.cap * sizeof(*d.idx));
+    d.pa = kmalloc(d.cap * sizeof(*d.pa));
     if (!d.idx || !d.pa) {
         kfree(d.idx);
         kfree(d.pa);
@@ -327,13 +327,13 @@ int vobj_sync(struct vobj *o) {
         each(o, from, note_dirty, &d);
         mutex_unlock(&o->lock);
         for (size_t i = 0; i < d.n;) {
-            size_t   run  = 1;
-            uint64_t off  = d.idx[i] * PAGE_SIZE;
+            size_t run = 1;
+            uint64_t off = d.idx[i] * PAGE_SIZE;
             uint64_t left = off < vn->size ? vn->size - off : 0;
-            long     r    = left ? vn->fs->vops->write(
-                                       vn, phys_to_virt(d.pa[i]),
-                                       left < PAGE_SIZE ? left : PAGE_SIZE, off)
-                                 : 0;
+            long r = left ? vn->fs->vops->write(
+                                vn, phys_to_virt(d.pa[i]),
+                                left < PAGE_SIZE ? left : PAGE_SIZE, off)
+                          : 0;
             if (r < 0 && !err) {
                 err = (int)r;
             }
@@ -357,4 +357,16 @@ int vobj_sync(struct vobj *o) {
     kfree(d.idx);
     kfree(d.pa);
     return err;
+}
+
+int vobj_count_attachments(struct vobj *obj) {
+    uint64_t flags = spin_lock_irqsave(&obj_lock);
+    int count = 0;
+    for (struct vm_area *area = obj->areas; area; area = area->obj_next) {
+        if (area->offset == 0) {
+            count++;
+        }
+    }
+    spin_unlock_irqrestore(&obj_lock, flags);
+    return count;
 }

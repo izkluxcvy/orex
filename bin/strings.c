@@ -69,7 +69,7 @@ int main(int argc, char **argv) {
             break;
         case 'n': {
             const char *e;
-            min = parse_num(optarg, 1, 1 << 20, &e);
+            min = parse_number(optarg, 1, 1 << 20, &e);
             if (e) {
                 errx(1, "%s: bad number", optarg);
             }

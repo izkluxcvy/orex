@@ -14,8 +14,8 @@ int main(int argc, char **argv) {
             return 125;
         }
         const char *e;
-        incr =
-            parse_num(optarg, -1000, 1000, &e); // nice() cuts it to its range
+        incr = parse_number(optarg, -1000, 1000,
+                            &e); // nice() cuts it to its range
         if (e) {
             errx(125, "%s: bad increment", optarg);
         }

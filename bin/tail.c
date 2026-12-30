@@ -19,7 +19,7 @@ static void number(const char *s) {
         s++;
     }
     const char *e;
-    n = parse_num(s, 0, 0x7fffffffffffffffLL, &e);
+    n = parse_number(s, 0, 0x7fffffffffffffffLL, &e);
     if (e) {
         errx(1, "%s: bad count", s);
     }

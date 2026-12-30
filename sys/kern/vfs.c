@@ -203,7 +203,7 @@ int vfs_fsync(struct vnode *vn) {
 
 // --- Permissions -------------------------------------------------------------
 
-int vfs_permission(struct vnode *vn, int mask, int real) {
+int vfs_check_permission(struct vnode *vn, int mask, int real) {
     struct cred *c = &curproc()->cred;
     uid_t uid = real ? c->ruid : c->euid;
 
@@ -366,7 +366,7 @@ static int walk(struct vnode *base, const char *path, int flags,
             err = -ENOTDIR;
             break;
         }
-        if ((err = vfs_permission(cur, X_OK, flags & VFS_REAL)) != 0) {
+        if ((err = vfs_check_permission(cur, X_OK, flags & VFS_REAL)) != 0) {
             break;
         }
         if (last && (flags & W_PARENT)) {
@@ -453,7 +453,7 @@ static int may_create(struct vnode *dir) {
     if (dir->nlink == 0) {
         return -ENOENT;
     }
-    return vfs_permission(dir, W_OK | X_OK, 0);
+    return vfs_check_permission(dir, W_OK | X_OK, 0);
 }
 
 static struct mount *mount_new(struct fs *fs) {
@@ -798,33 +798,42 @@ static int make_node(struct vnode *dir, const char *name, size_t len,
     return err;
 }
 
-int vfs_open_vnode(struct vnode *vn, int flags, struct file **out) {
-    int acc = flags & O_ACCMODE;
+int vfs_open_vnode(struct vnode *vnode, int flags, struct file **out) {
+    int access = flags & O_ACCMODE;
     int err = 0;
-    if (S_ISREG(vn->mode) || S_ISDIR(vn->mode)) {
-        if (acc != O_RDONLY && S_ISDIR(vn->mode)) {
+
+    // Files and directories
+    if (S_ISREG(vnode->mode) || S_ISDIR(vnode->mode)) {
+        if (access != O_RDONLY && S_ISDIR(vnode->mode)) {
             return -EISDIR;
         }
-        if (acc != O_RDONLY && !vn->fs->vops->write) {
+        if (access != O_RDONLY && !vnode->fs->vops->write) {
             return -EROFS;
         }
-        if ((flags & O_TRUNC) && acc != O_RDONLY && S_ISREG(vn->mode) &&
-            (err = vfs_truncate(vn, 0)) != 0) {
+        if ((flags & O_TRUNC) && access != O_RDONLY && S_ISREG(vnode->mode) &&
+            (err = vfs_truncate(vnode, 0)) != 0) {
             return err;
         }
         if (!(*out = file_create(&vnode_file_ops, flags, nullptr))) {
             return -ENOMEM;
         }
-        (*out)->vnode = vnode_ref(vn);
+        (*out)->vnode = vnode_ref(vnode);
         return 0;
     }
-    if (S_ISFIFO(vn->mode)) {
-        return fifo_open(vn, flags, out);
+
+    // FIFOs
+    if (S_ISFIFO(vnode->mode)) {
+        return fifo_open(vnode, flags, out);
     }
-    if (S_ISLNK(vn->mode)) {
+
+    // Not links
+    if (S_ISLNK(vnode->mode)) {
         return -ELOOP;
     }
-    return vn->fs->ops->open ? vn->fs->ops->open(vn, flags, out) : -ENXIO;
+
+    // Devices: call their own open
+    return vnode->fs->ops->open ? vnode->fs->ops->open(vnode, flags, out)
+                                : -ENXIO;
 }
 
 static int open_path(struct vnode *base, const char *path, int flags,
@@ -919,7 +928,7 @@ int vfs_open(struct vnode *base, const char *path, int flags, uint32_t mode,
     } else if ((flags & O_DIRECTORY) && !S_ISDIR(vn->mode)) {
         err = -ENOTDIR;
     } else if (!created) {
-        err = vfs_permission(vn, need, 0);
+        err = vfs_check_permission(vn, need, 0);
     }
     if (!err) {
         err = vfs_open_vnode(vn, flags & ~(created ? O_TRUNC : 0), out);
@@ -1077,7 +1086,7 @@ static int remove(struct vnode *base, const char *path, int want_dir) {
         err = !want_dir ? -EISDIR : w.len == 1 ? -EINVAL : -ENOTEMPTY;
     } else if (!victim) {
         err = -ENOENT;
-    } else if ((err = vfs_permission(dir, W_OK | X_OK, 0)) != 0) {
+    } else if ((err = vfs_check_permission(dir, W_OK | X_OK, 0)) != 0) {
     } else if (victim->covered_by || victim->root_of) {
         err = -EBUSY;
     } else if (!sticky_ok(dir, victim)) {
@@ -1145,7 +1154,7 @@ static int rename_checks(struct walk *o, struct walk *n, int flags) {
     if (o->dir->fs != n->dir->fs) {
         return -EXDEV;
     }
-    if ((err = vfs_permission(o->dir, W_OK | X_OK, 0)) != 0 ||
+    if ((err = vfs_check_permission(o->dir, W_OK | X_OK, 0)) != 0 ||
         (err = may_create(n->dir)) != 0) {
         return err;
     }
@@ -1175,7 +1184,7 @@ static int rename_checks(struct walk *o, struct walk *n, int flags) {
         if (is_below(n->dir, moved)) {
             return -EINVAL;
         }
-        if ((err = vfs_permission(moved, W_OK, 0)) != 0) {
+        if ((err = vfs_check_permission(moved, W_OK, 0)) != 0) {
             return err;
         }
     }
@@ -1239,7 +1248,7 @@ long vnode_read(struct vnode *vn, void *buf, size_t n, uint64_t off) {
 }
 
 int vfs_exec_check(struct vnode *vn) {
-    return S_ISREG(vn->mode) ? vfs_permission(vn, X_OK, 0) : -EACCES;
+    return S_ISREG(vn->mode) ? vfs_check_permission(vn, X_OK, 0) : -EACCES;
 }
 
 int vfs_exec_open(const char *path, struct vnode **out) {
@@ -1248,7 +1257,7 @@ int vfs_exec_open(const char *path, struct vnode **out) {
     if (err) {
         return err;
     }
-    err = S_ISREG(vn->mode) ? vfs_permission(vn, X_OK, 0) : -EACCES;
+    err = S_ISREG(vn->mode) ? vfs_check_permission(vn, X_OK, 0) : -EACCES;
     if (err) {
         vnode_put(vn);
         return err;
@@ -1264,7 +1273,7 @@ int vfs_access(struct vnode *base, const char *path, int mask, int flags) {
         return err;
     }
     int real = (flags & VFS_REAL) != 0;
-    err = mask ? vfs_permission(vn, mask, real) : 0;
+    err = mask ? vfs_check_permission(vn, mask, real) : 0;
     if (!err && (mask & W_OK) &&
         (S_ISREG(vn->mode) || S_ISDIR(vn->mode) || S_ISLNK(vn->mode)) &&
         !vn->fs->vops->write) {
@@ -1301,7 +1310,7 @@ int vfs_chdir(struct vnode *dir) {
     if (!S_ISDIR(dir->mode)) {
         return -ENOTDIR;
     }
-    int err = vfs_permission(dir, X_OK, 0);
+    int err = vfs_check_permission(dir, X_OK, 0);
     if (err) {
         return err;
     }
@@ -1424,7 +1433,7 @@ int vfs_utimes(struct vnode *vn, const struct k_timespec *ts) {
         if (!only_now) {
             return -EPERM;
         }
-        int err = vfs_permission(vn, W_OK, 0);
+        int err = vfs_check_permission(vn, W_OK, 0);
         if (err) {
             return err;
         }

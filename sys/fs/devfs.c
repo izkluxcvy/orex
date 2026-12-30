@@ -148,7 +148,7 @@ static long blocking_read(struct file *f, void *buf, size_t n) {
 
 static int random_poll(struct file *f) {
     (void)f;
-    return POLLOUT | (random_seeded() ? POLLIN : 0);
+    return POLLOUT | (random_is_seeded() ? POLLIN : 0);
 }
 
 static long random_write(struct file *f, const void *buf, size_t n) {

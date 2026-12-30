@@ -33,7 +33,7 @@ static void style(struct style *s, const char *arg) {
 
 static long number(const char *s, long min) {
     const char *e;
-    long n = parse_num(s, min, INT_MAX, &e);
+    long n = parse_number(s, min, INT_MAX, &e);
     if (e) {
         errx(1, "%s: bad number", s);
     }

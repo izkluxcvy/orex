@@ -39,12 +39,12 @@ static void parse_list(const char *s) {
             *dash = 0;
         }
         if (!dash || *tok) {
-            r.lo = parse_num(tok, 1, LONG_MAX, &e1);
+            r.lo = parse_number(tok, 1, LONG_MAX, &e1);
         }
         if (!dash) {
             r.hi = r.lo;
         } else if (dash[1]) {
-            r.hi = parse_num(dash + 1, r.lo, LONG_MAX, &e2);
+            r.hi = parse_number(dash + 1, r.lo, LONG_MAX, &e2);
         }
         if (e1 || e2 || (dash && !*tok && !dash[1])) {
             errx(1, "%s: bad list", s);

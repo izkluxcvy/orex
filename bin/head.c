@@ -7,7 +7,7 @@
 
 static long long count(const char *s) {
     const char *e;
-    long long n = parse_num(s, 0, 0x7fff'ffff'ffff'ffffLL, &e);
+    long long n = parse_number(s, 0, 0x7fff'ffff'ffff'ffffLL, &e);
     if (e) {
         errx(1, "%s: bad number", s);
     }

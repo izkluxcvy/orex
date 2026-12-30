@@ -64,6 +64,11 @@ int vm_prefault(struct vmspace *vm, uintptr_t va, size_t len, int access);
 
 int vm_write(struct vmspace *vm, uintptr_t va, const void *src, size_t len);
 
+long vm_attach(struct vobj *object, uintptr_t addr, size_t len, int prot,
+               bool replaces);
+int vm_detach(uintptr_t addr, bool (*is_ours)(struct vobj *object),
+              struct vobj **detached);
+
 long sys_mmap(uintptr_t addr, size_t len, long prot, long flags, long fd,
               long off);
 long sys_munmap(uintptr_t addr, size_t len);

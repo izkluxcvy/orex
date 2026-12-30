@@ -18,7 +18,7 @@ static void tablist(const char *s) {
     for (char *t = strtok_r(copy, ", \t", &save); t;
          t = strtok_r(NULL, ", \t", &save)) {
         const char *e;
-        long v = parse_num(t, 1, 0x7fffffff, &e);
+        long v = parse_number(t, 1, 0x7fffffff, &e);
         if (e || (nstops && v <= stops[nstops - 1])) {
             errx(1, "%s: bad tab list", s);
         }

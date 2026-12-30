@@ -33,10 +33,10 @@ static struct waitq seeded_wq;
 static void reseed_locked() {
     struct sha256 t = pool;
     uint64_t c = machdep_cycles();
-    sha256_update(&t, key, sizeof(key));
-    sha256_update(&t, &c, sizeof(c));
-    sha256_final(&t, key);
-    sha256_update(&pool, key, sizeof(key));
+    sha256_add(&t, key, sizeof(key));
+    sha256_add(&t, &c, sizeof(c));
+    sha256_finish(&t, key);
+    sha256_add(&pool, key, sizeof(key));
     pool_bits = 0;
     calls = 0;
     nonce++;
@@ -53,8 +53,8 @@ void random_add(const void *data, size_t n, int bits) {
     // Into the pool
     uint64_t c = machdep_cycles();
     uint64_t fl = spin_lock_irqsave(&lock);
-    sha256_update(&pool, &c, sizeof(c));
-    sha256_update(&pool, data, n);
+    sha256_add(&pool, &c, sizeof(c));
+    sha256_add(&pool, data, n);
     pool_bits += bits;
 
     // If seeded for the first time
@@ -88,7 +88,7 @@ void random_irq(unsigned vector) {
 void random_init() {
     spin_lock_init(&lock, "random");
     waitq_init(&seeded_wq);
-    sha256_init(&pool);
+    sha256_start(&pool);
 
     // Check for hardware RNG support
     int per = 0;
@@ -110,7 +110,7 @@ void random_init() {
     printf("random: %s, %d bits from it\n", name, bits);
 }
 
-bool random_seeded() { return seeded; }
+bool random_is_seeded() { return seeded; }
 
 void random_fill(void *out, size_t n) {
     uint8_t *p = out;

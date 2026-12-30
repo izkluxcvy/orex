@@ -5,6 +5,7 @@
 #include <exec.h>
 #include <fd.h>
 #include <futex.h>
+#include <ipc.h>
 #include <kmalloc.h>
 #include <memcpy.h>
 #include <memset.h>
@@ -486,6 +487,7 @@ void proc_thread_exit(int status) {
     fd_close_all(p);
     drop_cwd(p);
     vm_clear(p->vm);
+    ipc_exit(p);
     signal_exit(p);
     time_exit(p);
 

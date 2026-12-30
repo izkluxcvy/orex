@@ -115,7 +115,7 @@ void pci_init() {
     printf("pci: %d devices\n", ndevs);
 }
 
-struct pci_dev *pci_at(int index) {
+struct pci_dev *pci_get_device(int index) {
     return index >= 0 && index < ndevs ? &devs[index] : nullptr;
 }
 
@@ -145,7 +145,7 @@ void *pci_map_bar(const struct pci_dev *d, int bar, uint64_t off, size_t len) {
     return kmap_mmio(d->bar[bar] + off, len);
 }
 
-int pci_msix_route(const struct pci_dev *d, unsigned entry, uint8_t vector) {
+int pci_route_msix(const struct pci_dev *d, unsigned entry, uint8_t vector) {
     uint8_t cap = pci_find_cap(d, CAP_MSIX, 0);
     if (!cap) {
         return -1;

@@ -56,7 +56,7 @@ static void finish(FILE *f) {
 static long long number(const char *s, long long unit, long long max,
                         const char *what) {
     const char *e;
-    long long n = parse_num(s, 1, max / unit, &e);
+    long long n = parse_number(s, 1, max / unit, &e);
     if (e) {
         errx(1, "%s: bad %s", s, what);
     }

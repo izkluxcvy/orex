@@ -42,30 +42,31 @@ static void on_done(struct virtq *vq) {
 void virtio_rng_init() {
     // Find device
     struct pci_dev *pci = nullptr;
-    for (int i = 0; pci_at(i); i++) {
-        if (pci_at(i)->vendor == VIRTIO_VENDOR &&
-            pci_at(i)->device == VIRTIO_RNG_ID) {
-            pci = pci_at(i);
+    for (int i = 0; pci_get_device(i); i++) {
+        if (pci_get_device(i)->vendor == VIRTIO_VENDOR &&
+            pci_get_device(i)->device == VIRTIO_RNG_ID) {
+            pci = pci_get_device(i);
             break;
         }
     }
 
     // Open device
     uint64_t features;
-    if (!pci || virtio_open(pci, &vd) || virtio_features(&vd, 0, &features)) {
+    if (!pci || virtio_open(pci, &vd) ||
+        virtio_negotiate_features(&vd, 0, &features)) {
         return;
     }
 
     // Setup
     uintptr_t pa = pmm_alloc_page();
-    if (!pa || virtq_setup(&vd, &q, 0, on_done, nullptr)) {
-        virtio_fail(&vd);
+    if (!pa || virtq_init(&vd, &q, 0, on_done, nullptr)) {
+        virtio_set_failed(&vd);
         return;
     }
 
     // Ready
     buf = phys_to_virt(pa);
-    virtio_ready(&vd);
+    virtio_set_ready(&vd);
     printf("virtio-rng: pci %x:%x.%x%s\n", pci->bus, pci->slot, pci->func,
            q.polled ? " (polled)" : "");
 

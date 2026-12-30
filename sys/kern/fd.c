@@ -3,35 +3,36 @@
 
 #include <errno.h>
 #include <fd.h>
+#include <kmalloc.h>
 #include <lock.h>
 #include <proc.h>
 #include <resource.h>
 #include <signal.h>
 #include <thread.h>
 #include <uaccess.h>
+#include <vfs.h>
 
 static_assert(O_CLOEXEC == 02000000 && O_CLOFORK == 040000000,
-              "fd_flags_of has these bits");
-#include <vfs.h>
+              "open_to_fd_flags has these bits");
 
 struct file *fd_peek(long fd) {
     return fd < 0 || fd >= PROC_FD_MAX ? nullptr : curproc()->fds[fd];
 }
 
 struct file *fd_get(long fd) {
-    struct thread *t = curthread;
-    struct proc *p = curproc();
-    if (fd < 0 || fd >= PROC_FD_MAX || t->nborrowed == THREAD_BORROW_MAX) {
+    struct thread *thread = curthread;
+    struct proc *proc = curproc();
+    if (fd < 0 || fd >= PROC_FD_MAX || thread->nborrowed == THREAD_BORROW_MAX) {
         return nullptr;
     }
-    uint64_t flags = spin_lock_irqsave(&p->files_lock);
-    struct file *f = p->fds[fd];
-    if (f) {
-        file_ref(f);
-        t->borrowed[t->nborrowed++] = f;
+    uint64_t flags = spin_lock_irqsave(&proc->files_lock);
+    struct file *file = proc->fds[fd];
+    if (file) {
+        file_ref(file);
+        thread->borrowed[thread->nborrowed++] = file;
     }
-    spin_unlock_irqrestore(&p->files_lock, flags);
-    return f;
+    spin_unlock_irqrestore(&proc->files_lock, flags);
+    return file;
 }
 
 void fd_return_borrowed() {
@@ -139,116 +140,165 @@ long sys_write(long fd, const void *buf, long n) {
     return ret;
 }
 
-#define IOV_MAX         1024
-#define PIPE_BUF_ATOMIC 512
+#define IOV_MAX     1024
+#define GATHER_MAX  512 // as the pipe guarantees
+#define SCATTER_MAX 65536
 
 struct iovec {
     void *base;
     size_t len;
 };
 
-static long iov_check(const struct iovec *uiov, long count, int write,
-                      size_t *total) {
+// Checks the whole vector up front, so a bad one fails before any I/O.
+static long check_iovec(const struct iovec *user_iov, long count, bool write,
+                        size_t *total) {
     if (count < 0 || count > IOV_MAX) {
         return -EINVAL;
     }
     *total = 0;
     for (long i = 0; i < count; i++) {
-        struct iovec v;
-        if (copy_from_user(&v, &uiov[i], sizeof(v)) != 0) {
+        struct iovec part;
+        if (copy_from_user(&part, &user_iov[i], sizeof(part)) != 0) {
             return -EFAULT;
         }
-        if (v.len > (size_t)INT64_MAX - *total) {
+        if (part.len > (size_t)INT64_MAX - *total) {
             return -EINVAL;
         }
-        if (uaccess_prepare(v.base, v.len, !write) != 0) {
+        if (uaccess_prepare(part.base, part.len, !write) != 0) {
             return -EFAULT;
         }
-        *total += v.len;
+        *total += part.len;
     }
     return 0;
 }
 
-long sys_readv(long fd, const void *uiov, long count) {
-    struct file *f = fd_get_io(fd);
-    if (!f || (f->flags & O_ACCMODE) == O_WRONLY) {
-        return -EBADF;
+// One read of up to SCATTER_MAX bytes, spread over the vector.
+static long read_scattered(struct file *file, const struct iovec *user_iov,
+                           long count, size_t total) {
+    // Read into a buffer of our own
+    size_t size = total < SCATTER_MAX ? total : SCATTER_MAX;
+    char *buf = kmalloc(size);
+    if (!buf) {
+        return -ENOMEM;
     }
-    size_t total;
-    long err = iov_check(uiov, count, 0, &total);
-    if (err) {
-        return err;
+    curthread->uaccess_kernel = true;
+    long got = file->ops->read(file, buf, size);
+    curthread->uaccess_kernel = false;
+
+    // Copy it out, a vector at a time
+    long copied = 0;
+    for (long i = 0; i < count && copied < got; i++) {
+        struct iovec part;
+        if (copy_from_user(&part, &user_iov[i], sizeof(part)) != 0) {
+            got = -EFAULT;
+            break;
+        }
+        size_t chunk_size =
+            part.len < (size_t)(got - copied) ? part.len : got - copied;
+        if (copy_to_user(part.base, buf + copied, chunk_size) != 0) {
+            got = -EFAULT;
+            break;
+        }
+        copied += chunk_size;
     }
-    const struct iovec *iov = uiov;
+    kfree(buf);
+    return got;
+}
+
+// A read or a write for each part, until one falls short.
+static long transfer_each(struct file *file, const struct iovec *user_iov,
+                          long count, bool write) {
     long done = 0;
     for (long i = 0; i < count; i++) {
-        struct iovec v;
-        if (copy_from_user(&v, &iov[i], sizeof(v)) != 0) {
-            return done ? done : -EFAULT;
+        struct iovec part;
+        long moved = 0;
+        if (copy_from_user(&part, &user_iov[i], sizeof(part)) != 0) {
+            moved = -EFAULT; // unmapped since it was checked
+        } else if (part.len) {
+            moved = write ? file->ops->write(file, part.base, part.len)
+                          : file->ops->read(file, part.base, part.len);
         }
-        long n = v.len ? f->ops->read(f, v.base, v.len) : 0;
-        if (n < 0) {
-            return done ? done : n;
+        if (moved < 0) {
+            return done ? done : moved;
         }
-        done += n;
-        if ((size_t)n < v.len) {
+        done += moved;
+        if ((size_t)moved < part.len) {
             break;
         }
     }
     return done;
 }
 
-long sys_writev(long fd, const void *uiov, long count) {
-    struct file *f = fd_get_io(fd);
-    if (!f || (f->flags & O_ACCMODE) == O_RDONLY || !f->ops->write) {
+// Gathered into one write, so that pipes keep writes this small atomic.
+static long write_gathered(struct file *file, const struct iovec *user_iov,
+                           long count, size_t total) {
+    char buf[GATHER_MAX];
+    size_t gathered = 0;
+    for (long i = 0; i < count; i++) {
+        struct iovec part;
+        // Read again, so another thread may have changed it: never past buf.
+        if (copy_from_user(&part, &user_iov[i], sizeof(part)) != 0 ||
+            part.len > total - gathered ||
+            copy_from_user(buf + gathered, part.base, part.len) != 0) {
+            return -EFAULT;
+        }
+        gathered += part.len;
+    }
+    if (!gathered) {
+        return 0; // the vector shrank
+    }
+    curthread->uaccess_kernel = true;
+    long written = file->ops->write(file, buf, gathered);
+    curthread->uaccess_kernel = false;
+    return written;
+}
+
+long sys_readv(long fd, const void *user_iov, long count) {
+    // Check the descriptor and the vector
+    struct file *file = fd_get_io(fd);
+    if (!file || (file->flags & O_ACCMODE) == O_WRONLY) {
         return -EBADF;
     }
     size_t total;
-    long err = iov_check(uiov, count, 1, &total);
+    long err = check_iovec(user_iov, count, false, &total);
     if (err) {
         return err;
     }
-    const struct iovec *iov = uiov;
-    long done;
 
-    if (total <= PIPE_BUF_ATOMIC) {
-        char buf[PIPE_BUF_ATOMIC];
-        size_t at = 0;
-        for (long i = 0; i < count; i++) {
-            struct iovec v;
-            if (copy_from_user(&v, &iov[i], sizeof(v)) != 0 ||
-                v.len > total - at ||
-                copy_from_user(buf + at, v.base, v.len) != 0) {
-                return -EFAULT;
-            }
-            at += v.len;
-        }
-        curthread->uaccess_kernel = 1;
-        done = at ? f->ops->write(f, buf, at) : 0;
-        curthread->uaccess_kernel = 0;
-    } else {
-        done = 0;
-        for (long i = 0; i < count; i++) {
-            struct iovec v;
-            if (copy_from_user(&v, &iov[i], sizeof(v)) != 0) {
-                done = done ? done : -EFAULT;
-                break;
-            }
-            long n = v.len ? f->ops->write(f, v.base, v.len) : 0;
-            if (n < 0) {
-                done = done ? done : n;
-                break;
-            }
-            done += n;
-            if ((size_t)n < v.len) {
-                break;
-            }
-        }
+    // A pipe or a terminal: one read, as a second could wait for more
+    if (total && !(file->vnode && S_ISREG(file->vnode->mode))) {
+        return read_scattered(file, user_iov, count, total);
     }
-    if (done == -EPIPE) {
+
+    // A file: read into each buffer in turn
+    return transfer_each(file, user_iov, count, false);
+}
+
+long sys_writev(long fd, const void *user_iov, long count) {
+    // Check the descriptor and the vector
+    struct file *file = fd_get_io(fd);
+    if (!file || (file->flags & O_ACCMODE) == O_RDONLY || !file->ops->write) {
+        return -EBADF;
+    }
+    size_t total;
+    long err = check_iovec(user_iov, count, true, &total);
+    if (err) {
+        return err;
+    }
+
+    // Write it: a socket one message, a little in one piece, more part by part
+    long written;
+    if (total <= GATHER_MAX) {
+        written = write_gathered(file, user_iov, count, total);
+    } else {
+        written = transfer_each(file, user_iov, count, true);
+    }
+
+    // EPIPE means SIGPIPE too
+    if (written == -EPIPE) {
         signal_send(curproc(), SIGPIPE);
     }
-    return done;
+    return written;
 }
 
 static struct vnode *positional(struct file *f, long off, long *err) {
@@ -398,7 +448,7 @@ long sys_dup3(long fd, long nfd, long flags, int allow_same) {
     uint64_t lf = spin_lock_irqsave(&p->files_lock);
     struct file *old = p->fds[nfd];
     p->fds[nfd] = f;
-    p->fd_flags[nfd] = (uint8_t)fd_flags_of(flags);
+    p->fd_flags[nfd] = (uint8_t)open_to_fd_flags(flags);
     spin_unlock_irqrestore(&p->files_lock, lf);
     if (old) {
         drop(p, old);
@@ -474,7 +524,7 @@ long sys_pipe2(int *ufds, long flags) {
     if (err) {
         return err;
     }
-    int fdflags = fd_flags_of(flags);
+    int fdflags = open_to_fd_flags(flags);
     for (int i = 0; i < 2; i++) {
         ends[i]->flags |= (int)(flags & O_NONBLOCK);
     }

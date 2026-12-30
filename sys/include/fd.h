@@ -9,7 +9,7 @@ struct proc;
 #define FD_CLOEXEC 1
 #define FD_CLOFORK 2
 
-static inline int fd_flags_of(long oflags) {
+static inline int open_to_fd_flags(long oflags) {
     return (oflags & 02000000 ? FD_CLOEXEC : 0) |
            (oflags & 040000000 ? FD_CLOFORK : 0);
 }

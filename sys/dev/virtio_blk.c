@@ -61,7 +61,7 @@ static int add_data(struct vq_buf *b, int n, int max, void *buf, size_t len,
         if (!pa || n == max) {
             return -1;
         }
-        if (n > 1 && b[n - 1].pa + b[n - 1].len == pa &&
+        if (n > 1 && b[n - 1].paddr + b[n - 1].len == pa &&
             b[n - 1].write == write) {
             b[n - 1].len += (uint32_t)k;
         } else {
@@ -137,14 +137,14 @@ static void attach(struct pci_dev *pci) {
     struct vblk *v = &drives[ndrives];
     uint64_t     features;
     if (virtio_open(pci, &v->vd) || !v->vd.config ||
-        virtio_features(&v->vd, 0, &features)) {
+        virtio_negotiate_features(&v->vd, 0, &features)) {
         printf("virtio-blk: %02x:%02x.%x: not a device to drive\n", pci->bus,
                pci->slot, pci->func);
         return;
     }
     uintptr_t pa = pmm_alloc_page();
-    if (!pa || virtq_setup(&v->vd, &v->q, 0, on_done, v)) {
-        virtio_fail(&v->vd);
+    if (!pa || virtq_init(&v->vd, &v->q, 0, on_done, v)) {
+        virtio_set_failed(&v->vd);
         return;
     }
     v->hdr    = phys_to_virt(pa);
@@ -161,7 +161,7 @@ static void attach(struct pci_dev *pci) {
                                  .read    = vblk_read,
                                  .write   = vblk_write,
                                  .priv    = v};
-    virtio_ready(&v->vd);
+    virtio_set_ready(&v->vd);
     printf("virtio-blk: %s, %lu sectors (%lu MiB)%s\n", v->name,
            (unsigned long)sectors, (unsigned long)(sectors >> 11),
            v->q.polled ? ", polled" : "");
@@ -170,8 +170,8 @@ static void attach(struct pci_dev *pci) {
 }
 
 void virtio_blk_init() {
-    for (int i = 0; pci_at(i) && ndrives < MAX_DRIVES; i++) {
-        struct pci_dev *d = pci_at(i);
+    for (int i = 0; pci_get_device(i) && ndrives < MAX_DRIVES; i++) {
+        struct pci_dev *d = pci_get_device(i);
         if (d->vendor == VIRTIO_VENDOR && d->device == VIRTIO_BLK_ID) {
             attach(d);
         }

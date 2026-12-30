@@ -33,7 +33,7 @@ static int list(const char *arg) {
     // -l number: print its name
     if (arg) {
         const char *e;
-        int n = parse_num(arg, 1, 255, &e);
+        int n = parse_number(arg, 1, 255, &e);
         if (e || sig2str(n > 128 ? n - 128 : n, name) != 0) {
             fprintf(stderr, "kill: %s: no such signal\n", arg);
             return 1;
@@ -82,7 +82,7 @@ int main(int argc, char **argv) {
     int status = 0;
     for (; i < argc; i++) {
         const char *e;
-        pid_t pid = parse_num(argv[i], INT_MIN + 1, INT_MAX, &e);
+        pid_t pid = parse_number(argv[i], INT_MIN + 1, INT_MAX, &e);
         if (e) {
             fprintf(stderr, "kill: %s: not a pid\n", argv[i]);
             status = 1;

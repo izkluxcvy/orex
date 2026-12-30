@@ -573,6 +573,68 @@ static long do_brk(uintptr_t addr) {
     return (long)vm->brk;
 }
 
+long vm_attach(struct vobj *object, uintptr_t addr, size_t len, int prot,
+               bool replaces) {
+    struct vmspace *vm = curproc()->vm;
+    size_t size = page_round_up(len);
+    mutex_lock(&vm->lock);
+
+    int err = 0;
+    if (!can_map_more(vm, size)) {
+        err = -ENOMEM;
+    } else if (!addr) {
+        // Find room
+        addr = find_free_range(vm, size);
+        err = addr ? 0 : -ENOMEM;
+    } else if (!is_user_range(addr, size)) {
+        // Check addr
+        err = -EINVAL;
+    } else if (replaces) {
+        // Make room
+        err = vm_unmap(vm, addr, addr + size);
+    } else if (!is_range_free(vm, addr, addr + size)) {
+        err = -EINVAL;
+    }
+
+    // Map
+    if (!err) {
+        err = map_object(vm, addr, addr + size, prot, prot, nullptr,
+                         vobj_ref(object), 0);
+        if (err) {
+            vobj_put(object);
+        }
+    }
+    mutex_unlock(&vm->lock);
+    return err ? err : (long)addr;
+}
+
+static uintptr_t find_attachment_end(const struct vm_area *area) {
+    uintptr_t start = area->start;
+    const struct vm_area *next = area->next;
+    while (next && next->start == area->end && next->obj == area->obj &&
+           next->offset == next->start - start) {
+        area = next;
+        next = area->next;
+    }
+    return area->end;
+}
+
+int vm_detach(uintptr_t addr, bool (*is_ours)(struct vobj *object),
+              struct vobj **detached) {
+    struct vmspace *vm = curproc()->vm;
+    mutex_lock(&vm->lock);
+    struct vm_area *area = find_area(vm, addr);
+    bool is_attachment =
+        area && area->start == addr && area->obj && area->offset == 0;
+    int err = -EINVAL;
+    if (is_attachment && is_ours(area->obj)) {
+        *detached = area->obj;
+        err = vm_unmap(vm, addr, find_attachment_end(area));
+    }
+    mutex_unlock(&vm->lock);
+    return err;
+}
+
 long sys_mmap(uintptr_t addr, size_t len, long prot, long flags, long fd,
               long off) {
     struct vmspace *vm = curproc()->vm;

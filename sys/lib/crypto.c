@@ -60,7 +60,7 @@ static void block(struct sha256 *c, const uint8_t *p) {
     c->h[7] += h;
 }
 
-void sha256_init(struct sha256 *c) {
+void sha256_start(struct sha256 *c) {
     static const uint32_t iv[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372,
                                    0xa54ff53a, 0x510e527f, 0x9b05688c,
                                    0x1f83d9ab, 0x5be0cd19};
@@ -69,7 +69,7 @@ void sha256_init(struct sha256 *c) {
     c->n = 0;
 }
 
-void sha256_update(struct sha256 *c, const void *data, size_t n) {
+void sha256_add(struct sha256 *c, const void *data, size_t n) {
     const uint8_t *p = data;
     c->len += n;
     while (n) {
@@ -85,14 +85,14 @@ void sha256_update(struct sha256 *c, const void *data, size_t n) {
     }
 }
 
-void sha256_final(struct sha256 *c, uint8_t out[32]) {
+void sha256_finish(struct sha256 *c, uint8_t out[32]) {
     // Pad
     uint64_t bits = c->len * 8;
     uint8_t pad = 0x80;
-    sha256_update(c, &pad, 1);
+    sha256_add(c, &pad, 1);
     pad = 0;
     while (c->n != 56) {
-        sha256_update(c, &pad, 1);
+        sha256_add(c, &pad, 1);
     }
 
     // Append length
@@ -100,7 +100,7 @@ void sha256_final(struct sha256 *c, uint8_t out[32]) {
     for (int i = 0; i < 8; i++) {
         len[i] = (uint8_t)(bits >> (56 - 8 * i));
     }
-    sha256_update(c, len, 8);
+    sha256_add(c, len, 8);
 
     // Hash output, big-endian
     for (int i = 0; i < 8; i++) {
