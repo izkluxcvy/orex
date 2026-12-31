@@ -94,7 +94,7 @@ static void tell_parent(struct proc *proc, int code, int status) {
         return;
     }
     waitq_wakeup_all(&parent->child_exit);
-    const struct k_sigaction *action = &parent->sig_actions[SIGCHLD];
+    const struct sigaction *action = &parent->sig_actions[SIGCHLD];
     if (!(action->flags & SA_NOCLDSTOP)) {
         struct siginfo info = {.si_signo = SIGCHLD,
                                .si_code = code,
@@ -419,7 +419,7 @@ static void stop_proc(struct proc *proc, int sig) {
 // The mask for while the handler runs; returns the one to put back once it is
 // done.
 static uint64_t enter_handler_mask(struct thread *thread,
-                                   const struct k_sigaction *action, int sig) {
+                                   const struct sigaction *action, int sig) {
     // From before sigsuspend, if that is what it interrupts
     struct thread_sig *state = &thread->sig;
     uint64_t old = state->has_saved_mask ? state->saved_mask : state->blocked;
@@ -471,7 +471,7 @@ void signal_deliver(void *frame) {
         int sig = __builtin_ctzll(deliverable) + 1;
         struct siginfo info;
         take_signal(thread, sig, &info);
-        struct k_sigaction action = proc->sig_actions[sig];
+        struct sigaction action = proc->sig_actions[sig];
         bool is_default = action.handler == SIG_DFL;
 
         // Ignore it, or stop
@@ -514,7 +514,7 @@ void signal_deliver(void *frame) {
 void signal_thread_init(struct thread *thread, struct thread *creator) {
     thread->sig = (struct thread_sig){0};
     thread->sig.blocked = creator ? creator->sig.blocked : 0;
-    thread->sig.alt_stack = (struct k_stack){.flags = SS_DISABLE};
+    thread->sig.alt_stack = (struct sigaltstack){.flags = SS_DISABLE};
     waitq_init(&thread->sig_wait);
 }
 
@@ -546,10 +546,10 @@ void signal_exec(struct proc *proc) {
     uint64_t flags = spin_lock_irqsave(&sched_lock);
     for (int sig = 1; sig < NSIG; sig++) {
         if (proc->sig_actions[sig].handler != SIG_IGN) {
-            proc->sig_actions[sig] = (struct k_sigaction){0};
+            proc->sig_actions[sig] = (struct sigaction){0};
         }
     }
-    curthread->sig.alt_stack = (struct k_stack){.flags = SS_DISABLE};
+    curthread->sig.alt_stack = (struct sigaltstack){.flags = SS_DISABLE};
     spin_unlock_irqrestore(&sched_lock, flags);
 }
 
@@ -681,8 +681,8 @@ long sys_rt_sigqueueinfo(long pid, long sig, const struct siginfo *user_info) {
     return err < 0 ? err : 0;
 }
 
-long sys_rt_sigaction(long sig, const struct k_sigaction *user_action,
-                      struct k_sigaction *user_old, long set_size) {
+long sys_rt_sigaction(long sig, const struct sigaction *user_action,
+                      struct sigaction *user_old, long set_size) {
     // Check the signal; read the new action
     if (!is_valid_signal(sig) || set_size != sizeof(uint64_t)) {
         return -EINVAL;
@@ -690,7 +690,7 @@ long sys_rt_sigaction(long sig, const struct k_sigaction *user_action,
     if (user_action && (sig == SIGKILL || sig == SIGSTOP)) {
         return -EINVAL;
     }
-    struct k_sigaction action;
+    struct sigaction action;
     if (user_action &&
         copy_from_user(&action, user_action, sizeof(action)) != 0) {
         return -EFAULT;
@@ -699,7 +699,7 @@ long sys_rt_sigaction(long sig, const struct k_sigaction *user_action,
     // Set it; drop what it now ignores
     struct proc *proc = curproc();
     uint64_t flags = spin_lock_irqsave(&sched_lock);
-    struct k_sigaction old_action = proc->sig_actions[sig];
+    struct sigaction old_action = proc->sig_actions[sig];
     if (user_action) {
         action.mask &= ~UNBLOCKABLE;
         proc->sig_actions[sig] = action;
@@ -890,7 +890,7 @@ long sys_rt_sigtimedwait(const uint64_t *user_set, struct siginfo *user_info,
     return result;
 }
 
-static int check_alt_stack(const struct k_stack *stack) {
+static int check_alt_stack(const struct sigaltstack *stack) {
     if (stack->flags & ~(SS_DISABLE | SS_ONSTACK)) {
         return -EINVAL;
     }
@@ -898,27 +898,28 @@ static int check_alt_stack(const struct k_stack *stack) {
                                                                      : -ENOMEM;
 }
 
-static void set_alt_stack(struct thread *thread, const struct k_stack *stack) {
+static void set_alt_stack(struct thread *thread,
+                          const struct sigaltstack *stack) {
     if (stack->flags & SS_DISABLE) {
-        thread->sig.alt_stack = (struct k_stack){.flags = SS_DISABLE};
+        thread->sig.alt_stack = (struct sigaltstack){.flags = SS_DISABLE};
     } else {
         thread->sig.alt_stack =
-            (struct k_stack){.sp = stack->sp, .size = stack->size};
+            (struct sigaltstack){.sp = stack->sp, .size = stack->size};
     }
 }
 
-long sys_sigaltstack(const struct k_stack *user_stack,
-                     struct k_stack *user_old) {
+long sys_sigaltstack(const struct sigaltstack *user_stack,
+                     struct sigaltstack *user_old) {
     // On it now?
     struct thread *thread = curthread;
     uintptr_t sp = frame_get_user_sp(thread->frame);
-    struct k_stack old_stack = thread->sig.alt_stack;
+    struct sigaltstack old_stack = thread->sig.alt_stack;
     bool is_in_use = !(old_stack.flags & SS_DISABLE) && sp >= old_stack.sp &&
                      sp - old_stack.sp < old_stack.size;
 
     // Set a new one, unless we are on the old
     if (user_stack) {
-        struct k_stack new_stack;
+        struct sigaltstack new_stack;
         if (copy_from_user(&new_stack, user_stack, sizeof(new_stack)) != 0) {
             return -EFAULT;
         }
@@ -944,7 +945,7 @@ long sys_rt_sigreturn() {
     // Pop the frame
     struct thread *thread = curthread;
     uint64_t blocked;
-    struct k_stack alt_stack;
+    struct sigaltstack alt_stack;
     long retval;
     thread->syscall_nr = -1; // whatever retval says, this is no restart
     if (signal_frame_pop(thread->frame, &blocked, &alt_stack, &retval) != 0) {

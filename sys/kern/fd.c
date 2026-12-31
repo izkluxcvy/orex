@@ -8,6 +8,7 @@
 #include <proc.h>
 #include <resource.h>
 #include <signal.h>
+#include <socket.h>
 #include <thread.h>
 #include <uaccess.h>
 #include <vfs.h>
@@ -149,11 +150,6 @@ long sys_write(long fd, const void *buf, long size) {
 #define GATHER_MAX  512 // as the pipe guarantees
 #define SCATTER_MAX 65536
 
-struct iovec {
-    void *base;
-    size_t len;
-};
-
 // Checks the whole vector up front, so a bad one fails before any I/O.
 static long check_iovec(const struct iovec *user_iov, long count, bool write,
                         size_t *total) {
@@ -270,6 +266,11 @@ long sys_readv(long fd, const void *user_iov, long count) {
         return err;
     }
 
+    // A socket
+    if (file_is_socket(file)) {
+        return total ? socket_readv(file, user_iov, count) : 0;
+    }
+
     // A pipe or a terminal: one read, as a second could wait for more
     if (total && !(file->vnode && S_ISREG(file->vnode->mode))) {
         return read_scattered(file, user_iov, count, total);
@@ -293,7 +294,9 @@ long sys_writev(long fd, const void *user_iov, long count) {
 
     // Write it: a socket one message, a little in one piece, more part by part
     long written;
-    if (total <= GATHER_MAX) {
+    if (file_is_socket(file)) {
+        written = total ? socket_writev(file, user_iov, count) : 0;
+    } else if (total <= GATHER_MAX) {
         written = write_gathered(file, user_iov, count, total);
     } else {
         written = transfer_each(file, user_iov, count, true);

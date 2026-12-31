@@ -224,7 +224,7 @@ struct sigcontext {
 struct ucontext {
     uint64_t flags;
     uint64_t link;
-    struct k_stack stack;
+    struct sigaltstack stack;
     struct sigcontext mc;
     uint64_t sigmask;
 };
@@ -255,14 +255,14 @@ void frame_restart_syscall(void *frame, long nr) {
 uintptr_t frame_get_user_sp(void *frame) {
     return frame ? ((struct trapframe *)frame)->rsp : 0;
 }
-static bool is_on_stack(const struct k_stack *alt, uintptr_t sp) {
+static bool is_on_stack(const struct sigaltstack *alt, uintptr_t sp) {
     return !(alt->flags & SS_DISABLE) && alt->size && sp >= alt->sp &&
            sp - alt->sp < alt->size;
 }
 
-int signal_frame_push(void *frame, const struct k_sigaction *act,
+int signal_frame_push(void *frame, const struct sigaction *act,
                       const struct siginfo *info, uint64_t blocked,
-                      const struct k_stack *alt) {
+                      const struct sigaltstack *alt) {
     // Pick the stack: the one it is on, or the alternate
     struct trapframe *regs = frame;
     uintptr_t sp = regs->rsp - 128; // past the red zone
@@ -346,7 +346,7 @@ int signal_frame_push(void *frame, const struct k_sigaction *act,
 }
 
 // Whatever the handler left in uc is what the program goes on with.
-int signal_frame_pop(void *frame, uint64_t *blocked, struct k_stack *alt,
+int signal_frame_pop(void *frame, uint64_t *blocked, struct sigaltstack *alt,
                      long *retval) {
     // Read uc; the handler's ret already popped pretcode, so rsp is at it
     struct trapframe *regs = frame;

@@ -1614,6 +1614,7 @@ static void mark_mounted(struct ext2_fs *fs) {
     super->mnt_count++;
     super->mtime = encode_super_time(&super->mtime_high);
     sync_super(fs);
+    blk_sync(); // on the medium before any other change is
 }
 
 // Everything written already, as vfs_remount sees to.

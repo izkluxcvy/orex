@@ -104,7 +104,7 @@ static uint64_t get_deadline(int64_t ns) {
 }
 
 // Without a timeout the deadline is 0, for none.
-static long copy_timeout_in(const struct k_timespec *user_timeout,
+static long copy_timeout_in(const struct timespec *user_timeout,
                             uint64_t *deadline) {
     *deadline = 0;
     if (!user_timeout) {
@@ -155,7 +155,7 @@ long sys_poll(void *user_fds, long fd_count, long timeout_ms) {
 }
 
 long sys_ppoll(void *user_fds, long fd_count,
-               const struct k_timespec *user_timeout, const uint64_t *user_mask,
+               const struct timespec *user_timeout, const uint64_t *user_mask,
                long set_size) {
     uint64_t mask, deadline;
     long err = copy_timeout_in(user_timeout, &deadline);
@@ -288,23 +288,18 @@ static long select_until(long fd_limit, uint64_t *const user_sets[SET_COUNT],
     return result;
 }
 
-struct k_timeval {
-    int64_t sec, usec;
-};
-
 long sys_select(long fd_limit, void *user_read, void *user_write,
                 void *user_except, void *user_timeout) {
     uint64_t deadline = 0;
     if (user_timeout) {
-        struct k_timeval timeout;
+        struct timeval timeout;
         if (copy_from_user(&timeout, user_timeout, sizeof(timeout)) != 0) {
             return -EFAULT;
         }
         if (timeout.sec < 0 || timeout.usec < 0 || timeout.usec >= 1000000) {
             return -EINVAL;
         }
-        struct k_timespec ts = {.sec = timeout.sec,
-                                .nsec = timeout.usec * 1000};
+        struct timespec ts = {.sec = timeout.sec, .nsec = timeout.usec * 1000};
         deadline = get_deadline(timespec_to_ns(ts));
     }
     uint64_t *user_sets[SET_COUNT] = {user_read, user_write, user_except};
@@ -312,7 +307,7 @@ long sys_select(long fd_limit, void *user_read, void *user_write,
 }
 
 long sys_pselect6(long fd_limit, void *user_read, void *user_write,
-                  void *user_except, const struct k_timespec *user_timeout,
+                  void *user_except, const struct timespec *user_timeout,
                   const void *user_mask) {
     // Read the timeout and the mask, which comes with its size
     uint64_t mask, deadline;

@@ -267,9 +267,9 @@ void vfs_get_time(int64_t *sec, uint32_t *ns);
 void vfs_touch(struct vnode *vnode, int what, bool sync);
 void vfs_touch_atime(struct vnode *vnode); // atime, relatime style
 
-struct k_timespec;
+struct timespec;
 // times[2] or null
-int vfs_utimes(struct vnode *vnode, const struct k_timespec *times);
+int vfs_utimes(struct vnode *vnode, const struct timespec *times);
 
 int vfs_chmod(struct vnode *vnode, uint32_t mode);
 int vfs_chown(struct vnode *vnode, uint32_t uid, uint32_t gid); // -1 keeps
@@ -323,12 +323,12 @@ struct upath {
     struct vnode *base; // null for the cwd; the fd table holds it
 };
 
-long upath_get(long dirfd, const char *upath, struct upath *usage);
-void upath_put(struct upath *usage);
+long upath_get(long dirfd, const char *upath, struct upath *path);
+void upath_put(struct upath *path);
 long upath_lookup(long dirfd, const char *upath, long flags,
                   struct vnode **out);
 
-struct k_statfs;
+struct statfs;
 long sys_openat(long dirfd, const char *upath, long flags, long mode);
 long sys_fstat(long fd, struct stat *user_stat);
 long sys_fstatat(long dirfd, const char *upath, struct stat *user_stat,
@@ -350,14 +350,14 @@ long sys_faccessat(long dirfd, const char *upath, long mode, long flags);
 long sys_fchmodat(long dirfd, const char *upath, long mode, long flags);
 long sys_fchownat(long dirfd, const char *upath, long uid, long gid,
                   long flags);
-long sys_utimensat(long dirfd, const char *upath,
-                   const struct k_timespec *utimes, long flags);
+long sys_utimensat(long dirfd, const char *upath, const struct timespec *utimes,
+                   long flags);
 long sys_umask(long mask);
 long sys_chdir(const char *upath);
 long sys_fchdir(long fd);
 long sys_getcwd(char *user_buf, long size);
-long sys_statfs(const char *upath, struct k_statfs *user_stat);
-long sys_fstatfs(long fd, struct k_statfs *user_stat);
+long sys_statfs(const char *upath, struct statfs *user_stat);
+long sys_fstatfs(long fd, struct statfs *user_stat);
 long sys_sync();
 long sys_mount(const char *user_src, const char *user_target,
                const char *user_type, unsigned long flags, const void *data);

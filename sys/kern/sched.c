@@ -320,7 +320,7 @@ void sched_init() {
     printf("sched: initialized\n");
 }
 
-struct k_sched_param {
+struct sched_param {
     int32_t priority;
 };
 
@@ -370,9 +370,9 @@ static long set_policy_locked(struct thread *thread, long policy,
 }
 
 long sys_sched_setscheduler(long tid, long policy,
-                            const struct k_sched_param *user_param, bool keep) {
+                            const struct sched_param *user_param, bool keep) {
     // Read the parameter
-    struct k_sched_param param;
+    struct sched_param param;
     struct thread *thread;
     if (tid < 0 || !user_param) {
         return -EINVAL;
@@ -397,7 +397,7 @@ long sys_sched_setscheduler(long tid, long policy,
     return err;
 }
 
-long sys_sched_get(long tid, struct k_sched_param *user_param, int which) {
+long sys_sched_get(long tid, struct sched_param *user_param, int which) {
     struct thread *thread;
     if (tid < 0) {
         return -EINVAL;
@@ -413,7 +413,7 @@ long sys_sched_get(long tid, struct k_sched_param *user_param, int which) {
     if (which == 0) {
         return policy;
     }
-    struct k_sched_param param = {priority};
+    struct sched_param param = {priority};
     return copy_to_user(user_param, &param, sizeof(param));
 }
 
@@ -440,12 +440,12 @@ long sys_sched_affinity(long tid, unsigned long len, uint64_t *user_mask,
     return err ? err : 8;
 }
 
-long sys_sched_rr_get_interval(long tid, struct k_timespec *user_ts) {
+long sys_sched_rr_get_interval(long tid, struct timespec *user_ts) {
     long err = check_target(tid, false);
     if (err) {
         return err;
     }
-    struct k_timespec ts = {0, (int64_t)SCHED_QUANTUM * TICK_NS};
+    struct timespec ts = {0, (int64_t)SCHED_QUANTUM * TICK_NS};
     return copy_to_user(user_ts, &ts, sizeof(ts));
 }
 

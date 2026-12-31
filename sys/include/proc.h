@@ -98,7 +98,7 @@ struct proc {
 
     // Sent to the process as a whole; each thread has its own as well.
     uint64_t sig_pending;
-    struct k_sigaction sig_actions[NSIG];
+    struct sigaction sig_actions[NSIG];
     struct siginfo sig_infos[SIGRTMIN]; // the first sender of each
     struct queued_signal *sig_queue;    // real-time: every sender
     int sig_queued_count;               // with the threads' own

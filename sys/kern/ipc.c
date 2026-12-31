@@ -53,7 +53,7 @@
 
 struct ipc_object {
     int id;
-    struct k_ipc_perm perm;
+    struct ipc_perm perm;
 };
 
 struct ipc_table {
@@ -63,12 +63,12 @@ struct ipc_table {
 
 static int64_t get_seconds() { return time_get_real() / 1'000'000'000; }
 
-static bool is_owner(const struct k_ipc_perm *perm) {
+static bool is_owner(const struct ipc_perm *perm) {
     uid_t euid = curproc()->cred.euid;
     return euid == 0 || euid == perm->uid || euid == perm->cuid;
 }
 
-static bool is_allowed(const struct k_ipc_perm *perm, uint32_t wanted) {
+static bool is_allowed(const struct ipc_perm *perm, uint32_t wanted) {
     if (curproc()->cred.euid == 0) {
         return true;
     }
@@ -160,13 +160,13 @@ static int add_object(struct ipc_table *table, struct ipc_object *object,
     table->sequences[slot] = sequence;
     table->objects[slot] = object;
     object->id = sequence * SLOT_COUNT + slot;
-    object->perm = (struct k_ipc_perm){.key = key,
-                                       .uid = cred->euid,
-                                       .gid = cred->egid,
-                                       .cuid = cred->euid,
-                                       .cgid = cred->egid,
-                                       .mode = flags & 0777,
-                                       .seq = sequence};
+    object->perm = (struct ipc_perm){.key = key,
+                                     .uid = cred->euid,
+                                     .gid = cred->egid,
+                                     .cuid = cred->euid,
+                                     .cgid = cred->egid,
+                                     .mode = flags & 0777,
+                                     .seq = sequence};
     return object->id;
 }
 
@@ -175,8 +175,8 @@ static void remove_object(struct ipc_table *table,
     table->objects[object->id % SLOT_COUNT] = nullptr;
 }
 
-static void change_perm(struct k_ipc_perm *perm,
-                        const struct k_ipc_perm *new_perm) {
+static void change_perm(struct ipc_perm *perm,
+                        const struct ipc_perm *new_perm) {
     perm->uid = new_perm->uid;
     perm->gid = new_perm->gid;
     perm->mode = (perm->mode & ~0777U) | (new_perm->mode & 0777);
@@ -384,29 +384,29 @@ long sys_shmdt(uintptr_t addr) {
     return 0;
 }
 
-static long stat_segment(long id, struct k_shmid_ds *user_ds) {
-    struct k_shmid_ds ds;
+static long stat_segment(long id, struct shmid_ds *user_ds) {
+    struct shmid_ds ds;
     int err = 0;
     uint64_t irq_flags = spin_lock_irqsave(&sched_lock);
     struct segment *segment =
         (struct segment *)find_allowed(&segments, id, R_OK, &err);
     if (segment) {
-        ds = (struct k_shmid_ds){.shm_perm = segment->object.perm,
-                                 .shm_segsz = segment->size,
-                                 .shm_atime = segment->attach_time,
-                                 .shm_dtime = segment->detach_time,
-                                 .shm_ctime = segment->change_time,
-                                 .shm_cpid = segment->creator_pid,
-                                 .shm_lpid = segment->last_pid,
-                                 .shm_nattch =
-                                     vobj_count_attachments(segment->memory)};
+        ds = (struct shmid_ds){.shm_perm = segment->object.perm,
+                               .shm_segsz = segment->size,
+                               .shm_atime = segment->attach_time,
+                               .shm_dtime = segment->detach_time,
+                               .shm_ctime = segment->change_time,
+                               .shm_cpid = segment->creator_pid,
+                               .shm_lpid = segment->last_pid,
+                               .shm_nattch =
+                                   vobj_count_attachments(segment->memory)};
     }
     spin_unlock_irqrestore(&sched_lock, irq_flags);
     return err ? err : copy_to_user(user_ds, &ds, sizeof(ds));
 }
 
-static long change_segment(long id, const struct k_shmid_ds *user_ds) {
-    struct k_shmid_ds ds;
+static long change_segment(long id, const struct shmid_ds *user_ds) {
+    struct shmid_ds ds;
     if (copy_from_user(&ds, user_ds, sizeof(ds)) != 0) {
         return -EFAULT;
     }
@@ -699,7 +699,7 @@ static int do_batch_locked(long id, struct batch *batch, uint64_t deadline) {
 }
 
 long sys_semtimedop(long id, const void *user_operations, long count,
-                    const struct k_timespec *user_timeout) {
+                    const struct timespec *user_timeout) {
     // Copy from user
     if (count < 1) {
         return -EINVAL;
@@ -747,24 +747,24 @@ static struct undo *take_undos(struct semaphore_set *set, int index) {
     return taken;
 }
 
-static long stat_semaphore_set(long id, struct k_semid_ds *user_ds) {
-    struct k_semid_ds ds;
+static long stat_semaphore_set(long id, struct semid_ds *user_ds) {
+    struct semid_ds ds;
     int err = 0;
     uint64_t irq_flags = spin_lock_irqsave(&sched_lock);
     struct semaphore_set *set =
         (struct semaphore_set *)find_allowed(&semaphore_sets, id, R_OK, &err);
     if (set) {
-        ds = (struct k_semid_ds){.sem_perm = set->object.perm,
-                                 .sem_otime = set->operation_time,
-                                 .sem_ctime = set->change_time,
-                                 .sem_nsems = set->count};
+        ds = (struct semid_ds){.sem_perm = set->object.perm,
+                               .sem_otime = set->operation_time,
+                               .sem_ctime = set->change_time,
+                               .sem_nsems = set->count};
     }
     spin_unlock_irqrestore(&sched_lock, irq_flags);
     return err ? err : copy_to_user(user_ds, &ds, sizeof(ds));
 }
 
-static long change_semaphore_set(long id, const struct k_semid_ds *user_ds) {
-    struct k_semid_ds ds;
+static long change_semaphore_set(long id, const struct semid_ds *user_ds) {
+    struct semid_ds ds;
     if (copy_from_user(&ds, user_ds, sizeof(ds)) != 0) {
         return -EFAULT;
     }
@@ -932,9 +932,9 @@ static long set_all_semaphores(long id, const uint16_t *user_values) {
 long sys_semctl(long id, long index, long command, long arg) {
     switch (command) {
     case IPC_STAT:
-        return stat_semaphore_set(id, (struct k_semid_ds *)arg);
+        return stat_semaphore_set(id, (struct semid_ds *)arg);
     case IPC_SET:
-        return change_semaphore_set(id, (const struct k_semid_ds *)arg);
+        return change_semaphore_set(id, (const struct semid_ds *)arg);
     case IPC_RMID:
         return remove_semaphore_set(id);
     case GETVAL:
@@ -1253,29 +1253,29 @@ long sys_msgrcv(long id, void *user_message, size_t size, long type,
     return err ? err : (long)len;
 }
 
-static long stat_queue(long id, struct k_msqid_ds *user_ds) {
-    struct k_msqid_ds ds;
+static long stat_queue(long id, struct msqid_ds *user_ds) {
+    struct msqid_ds ds;
     int err = 0;
     uint64_t irq_flags = spin_lock_irqsave(&sched_lock);
     struct message_queue *queue =
         (struct message_queue *)find_allowed(&message_queues, id, R_OK, &err);
     if (queue) {
-        ds = (struct k_msqid_ds){.msg_perm = queue->object.perm,
-                                 .msg_stime = queue->send_time,
-                                 .msg_rtime = queue->receive_time,
-                                 .msg_ctime = queue->change_time,
-                                 .msg_cbytes = queue->byte_count,
-                                 .msg_qnum = queue->message_count,
-                                 .msg_qbytes = queue->max_bytes,
-                                 .msg_lspid = queue->last_sender_pid,
-                                 .msg_lrpid = queue->last_receiver_pid};
+        ds = (struct msqid_ds){.msg_perm = queue->object.perm,
+                               .msg_stime = queue->send_time,
+                               .msg_rtime = queue->receive_time,
+                               .msg_ctime = queue->change_time,
+                               .msg_cbytes = queue->byte_count,
+                               .msg_qnum = queue->message_count,
+                               .msg_qbytes = queue->max_bytes,
+                               .msg_lspid = queue->last_sender_pid,
+                               .msg_lrpid = queue->last_receiver_pid};
     }
     spin_unlock_irqrestore(&sched_lock, irq_flags);
     return err ? err : copy_to_user(user_ds, &ds, sizeof(ds));
 }
 
-static long change_queue(long id, const struct k_msqid_ds *user_ds) {
-    struct k_msqid_ds ds;
+static long change_queue(long id, const struct msqid_ds *user_ds) {
+    struct msqid_ds ds;
     if (copy_from_user(&ds, user_ds, sizeof(ds)) != 0) {
         return -EFAULT;
     }
@@ -1341,7 +1341,7 @@ long sys_msgctl(long id, long command, void *user_ds) {
  */
 
 static void report_object(struct kbuf *buf, const struct ipc_object *object) {
-    const struct k_ipc_perm *perm = &object->perm;
+    const struct ipc_perm *perm = &object->perm;
     kbuf_printf(buf, "%d %d %u %u %u %u %u", perm->key, object->id, perm->mode,
                 perm->uid, perm->gid, perm->cuid, perm->cgid);
 }

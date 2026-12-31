@@ -16,6 +16,7 @@
 #include <proc.h>
 #include <resource.h>
 #include <signal.h>
+#include <socket.h>
 #include <spinlock.h>
 #include <uaccess.h>
 #include <vfs.h>
@@ -1714,7 +1715,7 @@ void vfs_touch_atime(struct vnode *vnode) {
 #define UTIME_NOW  ((1L << 30) - 1)
 #define UTIME_OMIT ((1L << 30) - 2)
 
-int vfs_utimes(struct vnode *vnode, const struct k_timespec *times) {
+int vfs_utimes(struct vnode *vnode, const struct timespec *times) {
     // Check the times
     for (int i = 0; times && i < 2; i++) {
         if (times[i].nsec != UTIME_NOW && times[i].nsec != UTIME_OMIT &&
@@ -1968,6 +1969,9 @@ static void fill_file_stat(struct file *file, struct stat *stat) {
     } else {
         memset(stat, 0, sizeof(*stat));
         stat->st_mode = file->ops->ioctl ? S_IFCHR | 0620 : S_IFIFO | 0600;
+        if (file_is_socket(file)) {
+            stat->st_mode = S_IFSOCK | 0777;
+        }
     }
 }
 
@@ -2283,9 +2287,9 @@ long sys_fchownat(long dirfd, const char *upath, long uid, long gid,
 
 // A null path means dirfd itself, as futimens needs.
 long sys_utimensat(long dirfd, const char *upath,
-                   const struct k_timespec *user_times, long flags) {
+                   const struct timespec *user_times, long flags) {
     // Copy in the times
-    struct k_timespec times[2];
+    struct timespec times[2];
     if (flags & ~(long)AT_SYMLINK_NOFOLLOW) {
         return -EINVAL;
     }
@@ -2355,7 +2359,7 @@ long sys_getcwd(char *user_buf, long size) {
 }
 
 // Linux's struct statfs.
-struct k_statfs {
+struct statfs {
     int64_t type, bsize, blocks, bfree, bavail, files, ffree;
     int32_t fsid[2];
     int64_t namelen, frsize, flags, spare[4];
@@ -2363,26 +2367,26 @@ struct k_statfs {
 
 #define ST_RDONLY 1
 
-static long write_statfs(struct vnode *vnode, struct k_statfs *user_stat) {
+static long write_statfs(struct vnode *vnode, struct statfs *user_stat) {
     struct fs_usage usage = {.bsize = 4096};
     if (vnode->fs->ops->get_usage) {
         vnode->fs->ops->get_usage(vnode->fs, &usage);
     }
-    struct k_statfs stat = {.type = usage.magic,
-                            .bsize = usage.bsize,
-                            .blocks = usage.blocks,
-                            .bfree = usage.bfree,
-                            .bavail = usage.bavail,
-                            .files = usage.files,
-                            .ffree = usage.ffree,
-                            .fsid = {vnode->fs->dev, 0},
-                            .namelen = NAME_MAX,
-                            .frsize = usage.bsize,
-                            .flags = vnode->fs->vops->write ? 0 : ST_RDONLY};
+    struct statfs stat = {.type = usage.magic,
+                          .bsize = usage.bsize,
+                          .blocks = usage.blocks,
+                          .bfree = usage.bfree,
+                          .bavail = usage.bavail,
+                          .files = usage.files,
+                          .ffree = usage.ffree,
+                          .fsid = {vnode->fs->dev, 0},
+                          .namelen = NAME_MAX,
+                          .frsize = usage.bsize,
+                          .flags = vnode->fs->vops->write ? 0 : ST_RDONLY};
     return copy_to_user(user_stat, &stat, sizeof(stat));
 }
 
-long sys_statfs(const char *upath, struct k_statfs *user_stat) {
+long sys_statfs(const char *upath, struct statfs *user_stat) {
     struct vnode *vnode;
     long err = upath_lookup(AT_FDCWD, upath, 0, &vnode);
     if (err) {
@@ -2393,7 +2397,7 @@ long sys_statfs(const char *upath, struct k_statfs *user_stat) {
     return err;
 }
 
-long sys_fstatfs(long fd, struct k_statfs *user_stat) {
+long sys_fstatfs(long fd, struct statfs *user_stat) {
     struct file *file = fd_get(fd);
     if (!file) {
         return -EBADF;

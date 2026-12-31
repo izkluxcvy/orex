@@ -53,22 +53,27 @@ void time_drop_timers(struct proc *proc);
 void time_drop_all_timers(struct proc *proc);
 void time_add_child_times(struct proc *parent, struct proc *child);
 
-struct k_timespec {
+// Linux's, as the user has them.
+struct timespec {
     int64_t sec, nsec;
 };
 
-int64_t timespec_to_ns(struct k_timespec ts); // no further than INT64_MAX
-// EINVAL if not a time
-int copy_timespec_in(const struct k_timespec *user_ts, int64_t *ns);
+struct timeval {
+    int64_t sec, usec;
+};
 
-long sys_clock_gettime(long clock, struct k_timespec *user_ts);
-long sys_clock_settime(long clock, const struct k_timespec *user_ts);
-long sys_clock_getres(long clock, struct k_timespec *user_ts);
-long sys_nanosleep(const struct k_timespec *user_request,
-                   struct k_timespec *user_remaining);
+int64_t timespec_to_ns(struct timespec ts); // no further than INT64_MAX
+// EINVAL if not a time
+int copy_timespec_in(const struct timespec *user_ts, int64_t *ns);
+
+long sys_clock_gettime(long clock, struct timespec *user_ts);
+long sys_clock_settime(long clock, const struct timespec *user_ts);
+long sys_clock_getres(long clock, struct timespec *user_ts);
+long sys_nanosleep(const struct timespec *user_request,
+                   struct timespec *user_remaining);
 long sys_clock_nanosleep(long clock, long flags,
-                         const struct k_timespec *user_request,
-                         struct k_timespec *user_remaining);
+                         const struct timespec *user_request,
+                         struct timespec *user_remaining);
 long sys_setitimer(long which, const void *user_new, void *user_old);
 long sys_getitimer(long which, void *user_current);
 long sys_timer_create(long clock, const void *user_event, int *user_id);

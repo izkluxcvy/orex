@@ -23,14 +23,14 @@ void context_setup_clone(struct thread *child, uintptr_t sp, uintptr_t tls,
 
 void context_start_program(uint64_t rip, uint64_t rsp);
 
-struct k_sigaction;
-struct k_stack;
+struct sigaction;
+struct sigaltstack;
 struct siginfo;
 
-int signal_frame_push(void *frame, const struct k_sigaction *act,
+int signal_frame_push(void *frame, const struct sigaction *act,
                       const struct siginfo *info, uint64_t blocked,
-                      const struct k_stack *alt);
-int signal_frame_pop(void *frame, uint64_t *blocked, struct k_stack *alt,
+                      const struct sigaltstack *alt);
+int signal_frame_pop(void *frame, uint64_t *blocked, struct sigaltstack *alt,
                      long *retval);
 
 bool frame_is_syscall(void *frame);

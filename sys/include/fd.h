@@ -37,6 +37,12 @@ static inline int open_to_fd_flags(long oflags) {
 #define F_OWNER_PID  1
 #define F_OWNER_PGRP 2
 
+// One of the buffers that readv and writev are given, as the user has it.
+struct iovec {
+    void *base;
+    size_t len;
+};
+
 // Held until the syscall returns, whatever other threads close.
 struct file *fd_get(long fd);    // null unless open
 struct file *fd_get_io(long fd); // null for O_PATH handles too
@@ -66,13 +72,13 @@ long sys_fcntl(long fd, long cmd, long arg);
 long sys_flock(long fd, long operation);
 long sys_pipe2(int *user_fds, long flags);
 
-struct k_timespec;
+struct timespec;
 long sys_poll(void *user_fds, long fd_count, long timeout_ms);
 long sys_ppoll(void *user_fds, long fd_count,
-               const struct k_timespec *user_timeout, const uint64_t *user_mask,
+               const struct timespec *user_timeout, const uint64_t *user_mask,
                long set_size);
 long sys_select(long fd_limit, void *user_read, void *user_write,
                 void *user_except, void *user_timeout);
 long sys_pselect6(long fd_limit, void *user_read, void *user_write,
-                  void *user_except, const struct k_timespec *user_timeout,
+                  void *user_except, const struct timespec *user_timeout,
                   const void *user_mask);

@@ -123,16 +123,16 @@ static bool is_cpu_clock(long clock) {
 
 // In ns, as far as an int64_t goes: past some 292 years, that far and no
 // further.
-int64_t timespec_to_ns(struct k_timespec ts) {
+int64_t timespec_to_ns(struct timespec ts) {
     return ts.sec > INT64_MAX / NSEC - 1 ? INT64_MAX : ts.sec * NSEC + ts.nsec;
 }
 
-static bool is_valid_timespec(struct k_timespec ts) {
+static bool is_valid_timespec(struct timespec ts) {
     return ts.sec >= 0 && ts.nsec >= 0 && ts.nsec < NSEC;
 }
 
-int copy_timespec_in(const struct k_timespec *user_ts, int64_t *ns) {
-    struct k_timespec ts;
+int copy_timespec_in(const struct timespec *user_ts, int64_t *ns) {
+    struct timespec ts;
     if (copy_from_user(&ts, user_ts, sizeof(ts)) != 0) {
         return -EFAULT;
     }
@@ -143,18 +143,18 @@ int copy_timespec_in(const struct k_timespec *user_ts, int64_t *ns) {
     return 0;
 }
 
-static int copy_timespec_out(struct k_timespec *user_ts, int64_t ns) {
-    struct k_timespec ts = {ns / NSEC, ns % NSEC};
+static int copy_timespec_out(struct timespec *user_ts, int64_t ns) {
+    struct timespec ts = {ns / NSEC, ns % NSEC};
     return copy_to_user(user_ts, &ts, sizeof(ts));
 }
 
-long sys_clock_gettime(long clock, struct k_timespec *user_ts) {
+long sys_clock_gettime(long clock, struct timespec *user_ts) {
     int64_t ns;
     int err = clock_read(clock, &ns);
     return err ? err : copy_timespec_out(user_ts, ns);
 }
 
-long sys_clock_getres(long clock, struct k_timespec *user_ts) {
+long sys_clock_getres(long clock, struct timespec *user_ts) {
     int64_t ns;
     int err = clock_read(clock, &ns);
     if (err || !user_ts) {
@@ -421,7 +421,7 @@ static void move_real_timers() {
     }
 }
 
-long sys_clock_settime(long clock, const struct k_timespec *user_ts) {
+long sys_clock_settime(long clock, const struct timespec *user_ts) {
     // Read the new time; may we?
     if (clock != CLOCK_REALTIME) {
         return -EINVAL;
@@ -445,7 +445,7 @@ long sys_clock_settime(long clock, const struct k_timespec *user_ts) {
 
 // --- sleeping ----------------------------------------------------------------
 
-static long sleep_for(int64_t ns, struct k_timespec *user_remaining) {
+static long sleep_for(int64_t ns, struct timespec *user_remaining) {
     // Work out the deadline; run again after a stop, keep the first one
     struct thread *thread = curthread;
     uint64_t deadline = thread->sleep_deadline;
@@ -476,16 +476,16 @@ static long sleep_for(int64_t ns, struct k_timespec *user_remaining) {
     return 0;
 }
 
-long sys_nanosleep(const struct k_timespec *user_request,
-                   struct k_timespec *user_remaining) {
+long sys_nanosleep(const struct timespec *user_request,
+                   struct timespec *user_remaining) {
     int64_t ns;
     int err = copy_timespec_in(user_request, &ns);
     return err ? err : sleep_for(ns, user_remaining);
 }
 
 long sys_clock_nanosleep(long clock, long timer_flags,
-                         const struct k_timespec *user_request,
-                         struct k_timespec *user_remaining) {
+                         const struct timespec *user_request,
+                         struct timespec *user_remaining) {
     // Check the clock; read the time
     int64_t ns, now;
     int err = clock_read(clock, &now);
@@ -529,29 +529,25 @@ long sys_clock_nanosleep(long clock, long timer_flags,
 
 // --- itimers and alarm -------------------------------------------------------
 
-struct k_timeval {
-    int64_t sec, usec;
+struct itimerval {
+    struct timeval interval, value;
 };
 
-struct k_itimerval {
-    struct k_timeval interval, value;
-};
-
-static bool is_valid_timeval(struct k_timeval tv) {
+static bool is_valid_timeval(struct timeval tv) {
     return tv.sec >= 0 && tv.usec >= 0 && tv.usec < 1000000;
 }
 
 // As timespec_to_ns, no further than INT64_MAX.
-static uint64_t timeval_to_ns(struct k_timeval tv) {
+static uint64_t timeval_to_ns(struct timeval tv) {
     return tv.sec > INT64_MAX / NSEC - 1
                ? INT64_MAX
                : (uint64_t)tv.sec * NSEC + (uint64_t)tv.usec * 1000;
 }
 
-static struct k_timeval ns_to_timeval(uint64_t ns) {
+static struct timeval ns_to_timeval(uint64_t ns) {
     // Rounded up, so a timer still running never reads as 0.
     uint64_t microseconds = (ns + 999) / 1000;
-    return (struct k_timeval){microseconds / 1000000, microseconds % 1000000};
+    return (struct timeval){microseconds / 1000000, microseconds % 1000000};
 }
 
 // Until it goes off, in ns; 0 for one not armed. One due at any moment still
@@ -564,7 +560,7 @@ static uint64_t get_time_left(const struct ktimer *timer) {
     return timer->expires_at > now ? timer->expires_at - now : 1;
 }
 
-static void read_itimer(struct proc *proc, int which, struct k_itimerval *out) {
+static void read_itimer(struct proc *proc, int which, struct itimerval *out) {
     uint64_t left = 0, interval = 0;
     if (which == ITIMER_REAL) {
         struct ktimer *timer = proc->itimer_real;
@@ -584,7 +580,7 @@ long sys_getitimer(long which, void *user_current) {
     if (which < ITIMER_REAL || which > ITIMER_PROF) {
         return -EINVAL;
     }
-    struct k_itimerval current;
+    struct itimerval current;
     uint64_t flags = spin_lock_irqsave(&sched_lock);
     read_itimer(curproc(), which, &current);
     spin_unlock_irqrestore(&sched_lock, flags);
@@ -620,7 +616,7 @@ static int make_itimer_real(struct proc *proc) {
 }
 
 static void set_itimer(struct proc *proc, int which,
-                       const struct k_itimerval *new_value) {
+                       const struct itimerval *new_value) {
     uint64_t value = timeval_to_ns(new_value->value);
     uint64_t interval = timeval_to_ns(new_value->interval);
     if (which != ITIMER_REAL) {
@@ -638,7 +634,7 @@ static void set_itimer(struct proc *proc, int which,
 
 long sys_setitimer(long which, const void *user_new, void *user_old) {
     // Copy the new value in, and check it
-    struct k_itimerval new_value = {0}, old_value;
+    struct itimerval new_value = {0}, old_value;
     if (which < ITIMER_REAL || which > ITIMER_PROF) {
         return -EINVAL;
     }
@@ -675,14 +671,14 @@ long sys_setitimer(long which, const void *user_new, void *user_old) {
 #define SIGEV_NONE      1
 #define SIGEV_THREAD_ID 4 // Linux's: what the thread library's timers use
 
-struct k_sigevent {
+struct sigevent {
     uint64_t value;
     int32_t signo, notify;
     int32_t pad[12];
 };
 
-struct k_itimerspec {
-    struct k_timespec interval, value;
+struct itimerspec {
+    struct timespec interval, value;
 };
 
 static bool is_own_thread(int tid) {
@@ -705,7 +701,7 @@ long sys_timer_create(long clock, const void *user_event, int *user_id) {
     }
 
     // Read how it tells: a signal, or nothing
-    struct k_sigevent event = {.signo = SIGALRM, .notify = SIGEV_SIGNAL};
+    struct sigevent event = {.signo = SIGALRM, .notify = SIGEV_SIGNAL};
     if (user_event && copy_from_user(&event, user_event, sizeof(event)) != 0) {
         return -EFAULT;
     }
@@ -766,16 +762,16 @@ static struct ktimer *find_timer(long id) {
     return id >= 0 && id < TIMER_MAX ? proc->timers[id] : nullptr;
 }
 
-static void read_timer(struct ktimer *timer, struct k_itimerspec *out) {
+static void read_timer(struct ktimer *timer, struct itimerspec *out) {
     int64_t left = get_time_left(timer);
-    *out = (struct k_itimerspec){
+    *out = (struct itimerspec){
         {(int64_t)timer->interval / NSEC, (int64_t)timer->interval % NSEC},
         {left / NSEC, left % NSEC}};
 }
 
 // Give the timer a new value and interval; a value of 0 leaves it off.
-static void set_timer(struct ktimer *timer,
-                      const struct k_itimerspec *new_value, long timer_flags) {
+static void set_timer(struct ktimer *timer, const struct itimerspec *new_value,
+                      long timer_flags) {
     // Disarm it; set the new value and interval
     disarm(timer);
     int64_t value = timespec_to_ns(new_value->value);
@@ -801,7 +797,7 @@ static void set_timer(struct ktimer *timer,
 long sys_timer_settime(long id, long timer_flags, const void *user_new,
                        void *user_old) {
     // Copy the new value in, and check it
-    struct k_itimerspec new_value, old_value;
+    struct itimerspec new_value, old_value;
     if (copy_from_user(&new_value, user_new, sizeof(new_value)) != 0) {
         return -EFAULT;
     }
@@ -825,7 +821,7 @@ long sys_timer_settime(long id, long timer_flags, const void *user_new,
 }
 
 long sys_timer_gettime(long id, void *user_current) {
-    struct k_itimerspec current;
+    struct itimerspec current;
     uint64_t flags = spin_lock_irqsave(&sched_lock);
     struct ktimer *timer = find_timer(id);
     if (timer) {
@@ -965,8 +961,8 @@ long sys_times(void *user_times) {
 }
 
 // struct rusage: two timevals, then fourteen longs nobody counts yet.
-struct k_rusage {
-    struct k_timeval utime, stime;
+struct rusage {
+    struct timeval utime, stime;
     int64_t rest[14];
 };
 
@@ -974,7 +970,7 @@ struct k_rusage {
 // tells it.
 void time_fill_rusage(struct proc *proc, void *out) {
     settle_cputime(&proc->cputime, get_proc_cpu(proc));
-    *(struct k_rusage *)out = (struct k_rusage){
+    *(struct rusage *)out = (struct rusage){
         .utime = ns_to_timeval(proc->cputime.user_ns + proc->child_user_ns),
         .stime =
             ns_to_timeval(proc->cputime.system_ns + proc->child_system_ns)};
@@ -991,7 +987,7 @@ long sys_getrusage(long who, void *user_rusage) {
 
     // Read the times
     struct proc *proc = curproc();
-    struct k_rusage rusage = {0};
+    struct rusage rusage = {0};
     uint64_t flags = spin_lock_irqsave(&sched_lock);
     if (who == RUSAGE_CHILDREN) {
         rusage.utime = ns_to_timeval(proc->child_user_ns);

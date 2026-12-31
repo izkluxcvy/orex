@@ -20,7 +20,7 @@ SETUID_BINS := newgrp passwd su
 
 all: $(TARGET) $(ROOTFS)
 
-$(TARGET): owners mkcpio.py $(STATIC) $(BUILT)
+$(TARGET): Makefile owners mkcpio.py $(STATIC) $(BUILT)
 	cp -r ../etc $(ROOT)
 	mkdir -p $(ROOT)/usr && cp -r ../share $(ROOT)/usr/
 	mkdir -p $(ROOT)/dev $(ROOT)/mnt $(ROOT)/proc $(ROOT)/run $(ROOT)/tmp $(ROOT)/root $(ROOT)/home/user $(ROOT)/var/empty

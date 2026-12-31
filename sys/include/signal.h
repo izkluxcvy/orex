@@ -83,7 +83,7 @@ struct thread;
 #define CLD_STOPPED   5
 #define CLD_CONTINUED 6
 
-struct k_sigaction {
+struct sigaction {
     uintptr_t handler;
     uint64_t flags;
     uintptr_t restorer;
@@ -110,7 +110,7 @@ struct siginfo {
 static_assert(sizeof(struct siginfo) == 128);
 
 // sigaltstack's stack_t.
-struct k_stack {
+struct sigaltstack {
     uintptr_t sp;
     int32_t flags;
     uint32_t pad;
@@ -125,7 +125,7 @@ struct thread_sig {
     uint64_t saved_mask; // sigsuspend's mask to put back
     bool has_saved_mask; // whether saved_mask is set
     uint64_t wait_set;   // sigtimedwait's: these wake it too
-    struct k_stack alt_stack;
+    struct sigaltstack alt_stack;
     struct siginfo infos[SIGRTMIN]; // the first sender of each
     struct queued_signal *queue;    // real-time: every sender
 };
@@ -165,8 +165,8 @@ bool signal_is_ignored_or_blocked(struct proc *proc, int sig);
 void signal_kick_others_locked(struct proc *proc); // into signal_deliver
 
 long sys_kill(long pid, long sig);
-long sys_rt_sigaction(long sig, const struct k_sigaction *user_action,
-                      struct k_sigaction *user_old, long set_size);
+long sys_rt_sigaction(long sig, const struct sigaction *user_action,
+                      struct sigaction *user_old, long set_size);
 long sys_rt_sigprocmask(long how, const uint64_t *user_set, uint64_t *user_old,
                         long set_size);
 long sys_rt_sigreturn();
@@ -175,7 +175,7 @@ long sys_rt_sigsuspend(const uint64_t *user_mask, long set_size);
 long sys_rt_sigtimedwait(const uint64_t *user_set, struct siginfo *user_info,
                          const void *user_timeout, long set_size);
 long sys_rt_sigqueueinfo(long pid, long sig, const struct siginfo *user_info);
-long sys_sigaltstack(const struct k_stack *user_stack,
-                     struct k_stack *user_old);
+long sys_sigaltstack(const struct sigaltstack *user_stack,
+                     struct sigaltstack *user_old);
 long sys_tgkill(long tgid, long tid, long sig);
 long sys_pause();

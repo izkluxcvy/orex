@@ -6,22 +6,55 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "path.h"
+
 static bool force, sym, follow;
 
+// The directory that path is in: "a/b" is looked up as "a/.", and "b" as ".".
+static bool stat_parent(const char *path, struct stat *st) {
+    char dir[PATH_MAX];
+    int len = get_last_part(path) - path;
+    return snprintf(dir, sizeof(dir), "%.*s.", len, path) < PATH_MAX &&
+           stat(dir, st) == 0;
+}
+
+// Are they the same name in the same directory? "a" and "./a" are.
+static bool is_same_name(const char *a, const char *b) {
+    struct stat a_dir, b_dir;
+    return !strcmp(get_last_part(a), get_last_part(b)) &&
+           stat_parent(a, &a_dir) && stat_parent(b, &b_dir) &&
+           is_same_file(&a_dir, &b_dir);
+}
+
 static int make(const char *src, const char *dst) {
-    // -f: not onto the same file
+    // A hard link needs a source, not a directory; look before -f removes
+    // anything
     struct stat s, d;
-    if (force && !sym && !lstat(dst, &d) &&
-        !(follow ? stat(src, &s) : lstat(src, &s)) && s.st_dev == d.st_dev &&
-        s.st_ino == d.st_ino) {
-        fprintf(stderr, "ln: %s and %s are the same file\n", src, dst);
+    bool has_src = !(sym || follow ? stat(src, &s) : lstat(src, &s));
+    if (!sym && !has_src) {
+        fprintf(stderr, "ln: %s: %s\n", src, strerror(errno));
+        return 1;
+    }
+    if (!sym && S_ISDIR(s.st_mode)) {
+        fprintf(stderr, "ln: %s: is a directory\n", src);
         return 1;
     }
 
-    // -f: remove existing file
-    if (force && unlink(dst) != 0 && errno != ENOENT) {
-        fprintf(stderr, "ln: %s: %s\n", dst, strerror(errno));
-        return 1;
+    // -f: remove what is there, if it is not the source, and not a link to it
+    // already
+    if (force && !lstat(dst, &d)) {
+        bool same = has_src && is_same_file(&s, &d);
+        if ((same || !sym) && is_same_name(src, dst)) {
+            fprintf(stderr, "ln: %s and %s are the same file\n", src, dst);
+            return 1;
+        }
+        if (same && !sym) {
+            return 0;
+        }
+        if (unlink(dst) != 0) {
+            fprintf(stderr, "ln: %s: %s\n", dst, strerror(errno));
+            return 1;
+        }
     }
 
     // Create link

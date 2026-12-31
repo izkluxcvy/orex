@@ -34,15 +34,15 @@ void sched_unlock_new_thread();
 void sched_handle_tick();
 void sched_preempt();
 
-struct k_sched_param;
-struct k_timespec;
+struct sched_param;
+struct timespec;
 long sys_sched_setscheduler(long tid, long policy,
-                            const struct k_sched_param *user_param, bool keep);
+                            const struct sched_param *user_param, bool keep);
 // 0: policy, 1: param
-long sys_sched_get(long tid, struct k_sched_param *user_param, int which);
+long sys_sched_get(long tid, struct sched_param *user_param, int which);
 long sys_sched_get_priority_max(long policy);
 long sys_sched_get_priority_min(long policy);
-long sys_sched_rr_get_interval(long tid, struct k_timespec *user_ts);
+long sys_sched_rr_get_interval(long tid, struct timespec *user_ts);
 long sys_sched_affinity(long tid, unsigned long len, uint64_t *user_mask,
                         bool set);
 long sys_priority(long which, long who, long nice, bool set);

@@ -2502,6 +2502,14 @@ static void on_sigint(int sig) {
     got_sigint = 1;
 }
 
+// ^C ends the whole line that was typed, not only the command that ran. The
+// mark stays until the prompt, for a function's caller to end too.
+static void end_line_on_sigint(void) {
+    if (got_sigint) {
+        fail_quietly(128 + SIGINT);
+    }
+}
+
 static void run_traps(void) {
     for (int sig = 1; sig < NSIG; sig++) {
         if (trap_pending[sig] && traps[sig]) {
@@ -2622,6 +2630,9 @@ static int wait_job(struct job *j, int fg) {
         if (pid < 0) {
             if (errno == EINTR) {
                 run_traps();
+                if (!fg) {
+                    end_line_on_sigint(); // ^C ends "wait"
+                }
                 continue;
             }
             j->done = 1;
@@ -2641,6 +2652,10 @@ static int wait_job(struct job *j, int fg) {
     if (interactive && WIFSIGNALED(st) && WTERMSIG(st) != SIGINT &&
         WTERMSIG(st) != SIGPIPE) {
         fprintf(stderr, "%s\n", strsignal(WTERMSIG(st)));
+    }
+    if (fg && job_control && WIFSIGNALED(st) && WTERMSIG(st) == SIGINT &&
+        !traps[SIGINT]) {
+        got_sigint = 1; // for end_line_on_sigint
     }
     j->used = 0;
     return status_of(st);
@@ -3009,6 +3024,8 @@ static int run_simple(struct node *n, int nofork) {
             var_set(as[i], eq + 1, kind == B_SPECIAL ? 0 : V_EXPORT);
         }
         struct saves sv = {0};
+        char **outer_params = params;
+        int outer_nparams = nparams;
         jmp_buf jb, *outer = on_error;
         on_error = &jb;
         if (setjmp(jb) == 0) {
@@ -3017,6 +3034,9 @@ static int run_simple(struct node *n, int nofork) {
             fflush(nullptr);
         } else {
             st = last_status ? last_status : 1;
+            if (fun) { // the arguments are the caller's again
+                params = outer_params, nparams = outer_nparams;
+            }
         }
         on_error = outer;
         if (fn == b_exec && f.n == 1) {
@@ -3034,6 +3054,10 @@ static int run_simple(struct node *n, int nofork) {
                 if (rv[i].had) {
                     var_set(rv[i].name, rv[i].value, 0);
                     struct var *v = var_find(rv[i].name, strlen(rv[i].name));
+                    if (!rv[i].value) {
+                        free(v->value);
+                        v->value = nullptr;
+                    }
                     v->flags = rv[i].flags;
                 } else {
                     var_unset(rv[i].name);
@@ -3336,6 +3360,7 @@ static int run(struct node *n, int nofork) {
     }
     last_status = st;
     run_traps();
+    end_line_on_sigint();
     if (opt_e && st && !in_condition && !breaking && !continuing &&
         !returning && n->type != N_SEQ) {
         sh_exit(st);
@@ -3378,6 +3403,8 @@ static int run_source(struct src *src) {
         arena = a;
         jmp_buf jb, *outer = on_error;
         on_error = &jb;
+        int outer_condition = in_condition;
+        int outer_loop = loop_depth, outer_func = func_depth;
         struct parser p = {.src = src};
         int done = 0;
         if (setjmp(jb) == 0) {
@@ -3408,6 +3435,12 @@ static int run_source(struct src *src) {
             }
         } else {
             st = last_status;
+            // Out of the loops and functions it was in
+            in_condition = outer_condition;
+            loop_depth = outer_loop, func_depth = outer_func;
+            if (got_sigint && src->prompt) {
+                fputc('\n', stderr);
+            }
             if (interactive && src->prompt && !src->line_start) {
 
                 int c;
@@ -3416,15 +3449,15 @@ static int run_source(struct src *src) {
             }
             if (src->prompt) {
                 hist_commit(0);
+                got_sigint = 0;
             }
-            got_sigint = 0;
         }
         on_error = outer;
         arena = outer_arena;
         if (!a->keep) {
             arena_free(a);
         }
-        if (done || src->eof || exiting || returning) {
+        if (done || src->eof || exiting || returning || got_sigint) {
             break;
         }
     }
@@ -3946,6 +3979,7 @@ static void run_startup(const char *path) {
     run_source(s);
     func_depth--;
     returning = 0;
+    got_sigint = 0;
     close(fd);
     free(s);
 }
@@ -4016,11 +4050,12 @@ static int b_trap(int argc, char **argv) {
             exit_trap_pid = getpid();
             continue;
         }
-        if (!traps[sig]) {
-
-            signal(sig, interactive && sig == SIGINT ? on_sigint
-                        : interactive && (sig == SIGQUIT || sig == SIGTSTP ||
-                                          sig == SIGTTIN || sig == SIGTTOU)
+        if (!traps[sig] && interactive && sig == SIGINT) {
+            struct sigaction sa = {.sa_handler = on_sigint}; // no SA_RESTART
+            sigaction(sig, &sa, nullptr);
+        } else if (!traps[sig]) {
+            signal(sig, interactive && (sig == SIGQUIT || sig == SIGTSTP ||
+                                        sig == SIGTTIN || sig == SIGTTOU)
                             ? SIG_IGN
                             : SIG_DFL);
         } else if (!traps[sig][0]) {
@@ -4123,6 +4158,7 @@ static int b_read(int argc, char **argv) {
         ssize_t n = read(STDIN_FILENO, &c, 1);
         if (n < 0 && errno == EINTR) {
             run_traps();
+            end_line_on_sigint();
             continue;
         }
         if (n <= 0) {
@@ -5632,6 +5668,7 @@ int main(int argc, char **argv) {
             }
             sh_exit(exiting ? last_status : st);
         }
+        returning = 0; // a return outside any function: go on
         s.eof = 0;
     }
 }

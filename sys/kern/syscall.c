@@ -15,6 +15,7 @@
 #include <resource.h>
 #include <sched.h>
 #include <signal.h>
+#include <socket.h>
 #include <syscall.h>
 #include <thread.h>
 #include <vfs.h>
@@ -117,21 +118,21 @@ long syscall_dispatch(long nr, long a0, long a1, long a2, long a3, long a4,
     case SYS_poll:
         return sys_poll((void *)a0, a1, a2);
     case SYS_ppoll:
-        return sys_ppoll((void *)a0, a1, (const struct k_timespec *)a2,
+        return sys_ppoll((void *)a0, a1, (const struct timespec *)a2,
                          (const uint64_t *)a3, a4);
     case SYS_select:
         return sys_select(a0, (void *)a1, (void *)a2, (void *)a3, (void *)a4);
     case SYS_pselect6:
         return sys_pselect6(a0, (void *)a1, (void *)a2, (void *)a3,
-                            (const struct k_timespec *)a4, (const void *)a5);
+                            (const struct timespec *)a4, (const void *)a5);
     case SYS_uname:
         return sys_uname((struct utsname *)a0);
     case SYS_sethostname:
         return sys_sethostname((const char *)a0, a1);
     case SYS_statfs:
-        return sys_statfs((const char *)a0, (struct k_statfs *)a1);
+        return sys_statfs((const char *)a0, (struct statfs *)a1);
     case SYS_fstatfs:
-        return sys_fstatfs(a0, (struct k_statfs *)a1);
+        return sys_fstatfs(a0, (struct statfs *)a1);
     case SYS_getrlimit:
         return sys_getrlimit(a0, (struct rlimit64 *)a1);
     case SYS_setrlimit:
@@ -151,8 +152,8 @@ long syscall_dispatch(long nr, long a0, long a1, long a2, long a3, long a4,
     case SYS_fchownat:
         return sys_fchownat(a0, (const char *)a1, a2, a3, a4);
     case SYS_utimensat:
-        return sys_utimensat(a0, (const char *)a1,
-                             (const struct k_timespec *)a2, a3);
+        return sys_utimensat(a0, (const char *)a1, (const struct timespec *)a2,
+                             a3);
     case SYS_fcntl:
         return sys_fcntl(a0, a1, a2);
     case SYS_flock:
@@ -216,8 +217,8 @@ long syscall_dispatch(long nr, long a0, long a1, long a2, long a3, long a4,
     case SYS_ioctl:
         return sys_ioctl(a0, a1, (void *)a2);
     case SYS_rt_sigaction:
-        return sys_rt_sigaction(a0, (const struct k_sigaction *)a1,
-                                (struct k_sigaction *)a2, a3);
+        return sys_rt_sigaction(a0, (const struct sigaction *)a1,
+                                (struct sigaction *)a2, a3);
     case SYS_rt_sigprocmask:
         return sys_rt_sigprocmask(a0, (const uint64_t *)a1, (uint64_t *)a2, a3);
     case SYS_rt_sigreturn:
@@ -232,8 +233,8 @@ long syscall_dispatch(long nr, long a0, long a1, long a2, long a3, long a4,
     case SYS_rt_sigqueueinfo:
         return sys_rt_sigqueueinfo(a0, a1, (const struct siginfo *)a2);
     case SYS_sigaltstack:
-        return sys_sigaltstack((const struct k_stack *)a0,
-                               (struct k_stack *)a1);
+        return sys_sigaltstack((const struct sigaltstack *)a0,
+                               (struct sigaltstack *)a1);
     case SYS_pause:
         return sys_pause();
     case SYS_tkill:
@@ -241,17 +242,17 @@ long syscall_dispatch(long nr, long a0, long a1, long a2, long a3, long a4,
     case SYS_tgkill:
         return sys_tgkill(a0, a1, a2);
     case SYS_clock_gettime:
-        return sys_clock_gettime(a0, (struct k_timespec *)a1);
+        return sys_clock_gettime(a0, (struct timespec *)a1);
     case SYS_clock_settime:
-        return sys_clock_settime(a0, (const struct k_timespec *)a1);
+        return sys_clock_settime(a0, (const struct timespec *)a1);
     case SYS_clock_getres:
-        return sys_clock_getres(a0, (struct k_timespec *)a1);
+        return sys_clock_getres(a0, (struct timespec *)a1);
     case SYS_nanosleep:
-        return sys_nanosleep((const struct k_timespec *)a0,
-                             (struct k_timespec *)a1);
+        return sys_nanosleep((const struct timespec *)a0,
+                             (struct timespec *)a1);
     case SYS_clock_nanosleep:
-        return sys_clock_nanosleep(a0, a1, (const struct k_timespec *)a2,
-                                   (struct k_timespec *)a3);
+        return sys_clock_nanosleep(a0, a1, (const struct timespec *)a2,
+                                   (struct timespec *)a3);
     case SYS_getitimer:
         return sys_getitimer(a0, (void *)a1);
     case SYS_setitimer:
@@ -286,6 +287,38 @@ long syscall_dispatch(long nr, long a0, long a1, long a2, long a3, long a4,
         return sys_pipe2((int *)a0, 0);
     case SYS_pipe2:
         return sys_pipe2((int *)a0, a1);
+    case SYS_socket:
+        return sys_socket(a0, a1, a2);
+    case SYS_socketpair:
+        return sys_socketpair(a0, a1, a2, (int *)a3);
+    case SYS_bind:
+        return sys_bind(a0, (const void *)a1, a2);
+    case SYS_listen:
+        return sys_listen(a0, a1);
+    case SYS_accept:
+        return sys_accept4(a0, (void *)a1, (uint32_t *)a2, 0);
+    case SYS_accept4:
+        return sys_accept4(a0, (void *)a1, (uint32_t *)a2, a3);
+    case SYS_connect:
+        return sys_connect(a0, (const void *)a1, a2);
+    case SYS_sendto:
+        return sys_sendto(a0, (const void *)a1, a2, a3, (const void *)a4, a5);
+    case SYS_recvfrom:
+        return sys_recvfrom(a0, (void *)a1, a2, a3, (void *)a4, (uint32_t *)a5);
+    case SYS_sendmsg:
+        return sys_sendmsg(a0, (const void *)a1, a2);
+    case SYS_recvmsg:
+        return sys_recvmsg(a0, (void *)a1, a2);
+    case SYS_shutdown:
+        return sys_shutdown(a0, a1);
+    case SYS_getsockname:
+        return sys_getsockname(a0, (void *)a1, (uint32_t *)a2);
+    case SYS_getpeername:
+        return sys_getpeername(a0, (void *)a1, (uint32_t *)a2);
+    case SYS_setsockopt:
+        return sys_setsockopt(a0, a1, a2, (const void *)a3, a4);
+    case SYS_getsockopt:
+        return sys_getsockopt(a0, a1, a2, (void *)a3, (uint32_t *)a4);
     case SYS_shmget:
         return sys_shmget(a0, a1, a2);
     case SYS_shmat:
@@ -300,7 +333,7 @@ long syscall_dispatch(long nr, long a0, long a1, long a2, long a3, long a4,
         return sys_semtimedop(a0, (const void *)a1, a2, nullptr);
     case SYS_semtimedop:
         return sys_semtimedop(a0, (const void *)a1, a2,
-                              (const struct k_timespec *)a3);
+                              (const struct timespec *)a3);
     case SYS_semctl:
         return sys_semctl(a0, a1, a2, a3);
     case SYS_msgget:
@@ -317,10 +350,10 @@ long syscall_dispatch(long nr, long a0, long a1, long a2, long a3, long a4,
         return sys_mq_unlink((const char *)a0);
     case SYS_mq_timedsend:
         return sys_mq_timedsend(a0, (const void *)a1, a2, a3,
-                                (const struct k_timespec *)a4);
+                                (const struct timespec *)a4);
     case SYS_mq_timedreceive:
         return sys_mq_timedreceive(a0, (void *)a1, a2, (unsigned *)a3,
-                                   (const struct k_timespec *)a4);
+                                   (const struct timespec *)a4);
     case SYS_mq_notify:
         return sys_mq_notify(a0, (const void *)a1);
     case SYS_mq_getsetattr:
@@ -357,21 +390,21 @@ long syscall_dispatch(long nr, long a0, long a1, long a2, long a3, long a4,
         return sys_execveat(a0, (const char *)a1, (const char *const *)a2,
                             (const char *const *)a3, a4);
     case SYS_sched_setscheduler:
-        return sys_sched_setscheduler(a0, a1, (const struct k_sched_param *)a2,
+        return sys_sched_setscheduler(a0, a1, (const struct sched_param *)a2,
                                       false);
     case SYS_sched_setparam:
-        return sys_sched_setscheduler(a0, 0, (const struct k_sched_param *)a1,
+        return sys_sched_setscheduler(a0, 0, (const struct sched_param *)a1,
                                       true);
     case SYS_sched_getscheduler:
         return sys_sched_get(a0, nullptr, 0);
     case SYS_sched_getparam:
-        return sys_sched_get(a0, (struct k_sched_param *)a1, 1);
+        return sys_sched_get(a0, (struct sched_param *)a1, 1);
     case SYS_sched_get_priority_max:
         return sys_sched_get_priority_max(a0);
     case SYS_sched_get_priority_min:
         return sys_sched_get_priority_min(a0);
     case SYS_sched_rr_get_interval:
-        return sys_sched_rr_get_interval(a0, (struct k_timespec *)a1);
+        return sys_sched_rr_get_interval(a0, (struct timespec *)a1);
     case SYS_sched_setaffinity:
         return sys_sched_affinity(a0, a1, (uint64_t *)a2, true);
     case SYS_sched_getaffinity:

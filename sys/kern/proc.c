@@ -611,7 +611,7 @@ static void give_children(struct proc *proc, struct proc *heir) {
 static void tell_parent(struct proc *proc, struct proc *heir) {
     announce_exit(proc);
     struct proc *parent = proc->parent;
-    const struct k_sigaction *action = &parent->sig_actions[SIGCHLD];
+    const struct sigaction *action = &parent->sig_actions[SIGCHLD];
     bool is_unwanted =
         action->handler == SIG_IGN || (action->flags & SA_NOCLDWAIT);
     if (is_unwanted && parent != heir && heir != &proc0) {

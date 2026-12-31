@@ -33,12 +33,12 @@
 #define SIGEV_NONE      1
 #define SIGEV_THREAD_ID 4
 
-struct k_mq_attr {
+struct mq_attr {
     int64_t flags, max_count, max_size, count;
     int64_t pad[4];
 };
 
-struct k_sigevent {
+struct sigevent {
     uint64_t value;
     int32_t signo, notify;
     int32_t thread_id, pad[11];
@@ -53,7 +53,7 @@ struct message {
 
 struct registration {
     pid_t pid;
-    struct k_sigevent event;
+    struct sigevent event;
 };
 
 struct queue {
@@ -160,8 +160,7 @@ static int copy_name_in(const char *user_name, char name[MAX_NAME_LEN + 1]) {
     return 0;
 }
 
-static int copy_attr_in(const struct k_mq_attr *user_attr,
-                        struct k_mq_attr *attr) {
+static int copy_attr_in(const struct mq_attr *user_attr, struct mq_attr *attr) {
     if (copy_from_user(attr, user_attr, sizeof(*attr)) != 0) {
         return -EFAULT;
     }
@@ -172,7 +171,7 @@ static int copy_attr_in(const struct k_mq_attr *user_attr,
 }
 
 static struct queue *create_queue(const char *name, long mode,
-                                  const struct k_mq_attr *attr) {
+                                  const struct mq_attr *attr) {
     struct queue *queue = kmalloc(sizeof(*queue));
     if (!queue) {
         return nullptr;
@@ -235,8 +234,8 @@ long sys_mq_open(const char *user_name, long flags, long mode,
     if (err) {
         return err;
     }
-    struct k_mq_attr attr = {.max_count = DEFAULT_MESSAGE_COUNT,
-                             .max_size = DEFAULT_MESSAGE_SIZE};
+    struct mq_attr attr = {.max_count = DEFAULT_MESSAGE_COUNT,
+                           .max_size = DEFAULT_MESSAGE_SIZE};
     if ((flags & O_CREAT) && user_attr) {
         err = copy_attr_in(user_attr, &attr);
         if (err) {
@@ -328,13 +327,13 @@ struct time_limit {
     int err;
 };
 
-static int copy_time_limit_in(const struct k_timespec *user_time,
+static int copy_time_limit_in(const struct timespec *user_time,
                               struct time_limit *limit) {
     *limit = (struct time_limit){.is_set = user_time};
     if (!user_time) {
         return 0;
     }
-    struct k_timespec ts;
+    struct timespec ts;
     if (copy_from_user(&ts, user_time, sizeof(ts)) != 0) {
         return -EFAULT;
     }
@@ -379,7 +378,7 @@ static void notify_locked(struct queue *queue) {
     if (!proc) {
         return;
     }
-    const struct k_sigevent *event = &queue->registration.event;
+    const struct sigevent *event = &queue->registration.event;
     queue->registration.pid = 0;
 
     // Send signal
@@ -398,7 +397,7 @@ static void notify_locked(struct queue *queue) {
     }
 }
 
-static bool is_good_event(const struct k_sigevent *event) {
+static bool is_good_event(const struct sigevent *event) {
     switch (event->notify) {
     case SIGEV_NONE:
         return true;
@@ -416,7 +415,7 @@ long sys_mq_notify(long fd, const void *user_event) {
     if (!file) {
         return -EBADF;
     }
-    struct k_sigevent event = {};
+    struct sigevent event = {};
     if (user_event) {
         if (copy_from_user(&event, user_event, sizeof(event)) != 0) {
             return -EFAULT;
@@ -497,7 +496,7 @@ static int send_message_locked(struct file *file, struct message *message,
 
 long sys_mq_timedsend(long fd, const void *user_data, size_t len,
                       unsigned long priority,
-                      const struct k_timespec *user_time) {
+                      const struct timespec *user_time) {
     // Check arguments
     struct file *file = get_queue_file(fd);
     if (!file || (file->flags & O_ACCMODE) == O_RDONLY) {
@@ -556,7 +555,7 @@ static int receive_message_locked(struct file *file,
 
 long sys_mq_timedreceive(long fd, void *user_data, size_t size,
                          unsigned *user_priority,
-                         const struct k_timespec *user_time) {
+                         const struct timespec *user_time) {
     // Check the arguments
     struct file *file = get_queue_file(fd);
     if (!file || (file->flags & O_ACCMODE) == O_WRONLY) {
@@ -603,7 +602,7 @@ long sys_mq_getsetattr(long fd, const void *user_new, void *user_old) {
     if (!file) {
         return -EBADF;
     }
-    struct k_mq_attr new_attr;
+    struct mq_attr new_attr;
     if (user_new &&
         copy_from_user(&new_attr, user_new, sizeof(new_attr)) != 0) {
         return -EFAULT;
@@ -612,10 +611,10 @@ long sys_mq_getsetattr(long fd, const void *user_new, void *user_old) {
     // Read them all
     const struct queue *queue = file->data;
     uint64_t irq_flags = spin_lock_irqsave(&sched_lock);
-    struct k_mq_attr old_attr = {.flags = file->flags & O_NONBLOCK,
-                                 .max_count = queue->max_count,
-                                 .max_size = queue->max_size,
-                                 .count = queue->count};
+    struct mq_attr old_attr = {.flags = file->flags & O_NONBLOCK,
+                               .max_count = queue->max_count,
+                               .max_size = queue->max_size,
+                               .count = queue->count};
     if (user_new) {
         file->flags =
             (file->flags & ~O_NONBLOCK) | (int)(new_attr.flags & O_NONBLOCK);
